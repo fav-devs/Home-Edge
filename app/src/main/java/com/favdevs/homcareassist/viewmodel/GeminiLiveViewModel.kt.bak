@@ -1,0 +1,259 @@
+package com.favdevs.homcareassist.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.favdevs.homcareassist.service.ConversationState
+import com.favdevs.homcareassist.service.ConnectionStatus
+import com.favdevs.homcareassist.service.GeminiLiveStreamingServiceV2
+import com.favdevs.homcareassist.service.GeminiLiveServiceFactory
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+
+/**
+ * ViewModel for managing Gemini Live Streaming Service V2
+ * Handles real-time voice conversations with function calling for elderly users
+ */
+class GeminiLiveViewModel(application: Application) : AndroidViewModel(application) {
+    
+    private val serviceFactory = GeminiLiveServiceFactory.getInstance(application)
+    private val liveService: GeminiLiveStreamingServiceV2 by lazy { 
+        serviceFactory.getLiveService() 
+    }
+    
+    // Core state flows from service
+    val conversationState: StateFlow<ConversationState> = liveService.conversationState
+    val connectionStatus: StateFlow<ConnectionStatus> = liveService.connectionStatus
+    val currentResponse: StateFlow<String> = liveService.currentResponse
+    val isProcessing: StateFlow<Boolean> = liveService.isProcessing
+    
+    // UI-specific state
+    private val _isMicrophoneMuted = MutableStateFlow(false)
+    val isMicrophoneMuted: StateFlow<Boolean> = _isMicrophoneMuted.asStateFlow()
+    
+    private val _errorMessage = MutableStateFlow<String?>(null)
+    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+    
+    private val _sessionTimeoutWarning = MutableStateFlow(false)
+    val sessionTimeoutWarning: StateFlow<Boolean> = _sessionTimeoutWarning.asStateFlow()
+    
+    // Combined UI state for easy consumption
+    val uiState: StateFlow<LiveUiState> = combine(
+        conversationState,
+        connectionStatus,
+        isProcessing,
+        isMicrophoneMuted,
+        errorMessage,
+        sessionTimeoutWarning
+    ) { conversation, connection, processing, muted, error, timeoutWarning ->
+        LiveUiState(
+            conversationState = conversation,
+            connectionStatus = connection,
+            isProcessing = processing,
+            isMicrophoneMuted = muted,
+            errorMessage = error,
+            sessionTimeoutWarning = timeoutWarning,
+            canStartConversation = conversation == ConversationState.IDLE && connection == ConnectionStatus.DISCONNECTED,
+            canStopConversation = conversation != ConversationState.IDLE,
+            showMicrophoneButton = conversation == ConversationState.LISTENING,
+            showProcessingIndicator = processing,
+            isConnected = connection == ConnectionStatus.CONNECTED
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = LiveUiState()
+    )
+    
+    init {
+        // Monitor for session timeout warnings
+        viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(60000) // Check every minute
+                if (serviceFactory.isServiceActive() && liveService.isSessionNearTimeout()) {
+                    _sessionTimeoutWarning.value = true
+                }
+            }
+        }
+        
+        // Monitor conversation state changes
+        viewModelScope.launch {
+            conversationState.collect { state ->
+                // Clear error when conversation starts successfully
+                if (state == ConversationState.LISTENING) {
+                    _errorMessage.value = null
+                }
+                
+                // Set error message for error states
+                if (state == ConversationState.ERROR) {
+                    _errorMessage.value = "I'm having trouble with our conversation right now. Let's try again in a moment."
+                }
+            }
+        }
+    }
+    
+    /**
+     * Start a new live voice conversation
+     */
+    fun startLiveConversation() {
+        viewModelScope.launch {
+            try {
+                _errorMessage.value = null
+                val result = liveService.startLiveConversation()
+                
+                if (result.isFailure) {
+                    _errorMessage.value = "I couldn't start our voice conversation right now. Please make sure you're connected to the internet and try again."
+                }
+            } catch (e: Exception) {
+                _errorMessage.value = "Something went wrong starting our conversation. Please try again."
+            }
+        }
+    }
+    
+    /**
+     * Stop the current live conversation
+     */
+    fun stopLiveConversation() {
+        viewModelScope.launch {
+            try {
+                liveService.stopLiveConversation()
+                _sessionTimeoutWarning.value = false
+                _isMicrophoneMuted.value = false
+            } catch (e: Exception) {
+                _errorMessage.value = "I had trouble stopping the conversation, but it should be stopped now."
+            }
+        }
+    }
+    
+    /**
+     * Send a text message to the live conversation
+     */
+    fun sendTextMessage(message: String) {
+        if (message.isBlank()) return
+        
+        viewModelScope.launch {
+            try {
+                liveService.sendTextMessage(message)
+            } catch (e: Exception) {
+                _errorMessage.value = "I couldn't send that message. Please try speaking instead or try again."
+            }
+        }
+    }
+    
+    /**
+     * Toggle microphone mute/unmute
+     */
+    fun toggleMicrophone() {
+        try {
+            liveService.toggleMicrophone()
+            _isMicrophoneMuted.value = !_isMicrophoneMuted.value
+        } catch (e: Exception) {
+            _errorMessage.value = "I had trouble with the microphone. Please try again."
+        }
+    }
+    
+    /**
+     * Set the user ID for the session
+     */
+    fun setUserId(userId: String) {
+        liveService.setUserId(userId)
+    }
+    
+    /**
+     * Clear any current error message
+     */
+    fun clearError() {
+        _errorMessage.value = null
+    }
+    
+    /**
+     * Extend session when approaching timeout
+     */
+    fun extendSession() {
+        viewModelScope.launch {
+            stopLiveConversation()
+            kotlinx.coroutines.delay(1000) // Brief pause
+            startLiveConversation()
+            _sessionTimeoutWarning.value = false
+        }
+    }
+    
+    /**
+     * Dismiss session timeout warning
+     */
+    fun dismissTimeoutWarning() {
+        _sessionTimeoutWarning.value = false
+    }
+    
+    /**
+     * Get friendly status message for elderly users
+     */
+    fun getFriendlyStatusMessage(): String {
+        return when (uiState.value.conversationState) {
+            ConversationState.IDLE -> "Ready to talk! Press the microphone button when you'd like to have a conversation."
+            ConversationState.CONNECTING -> "Just a moment... I'm getting ready to talk with you."
+            ConversationState.LISTENING -> "I'm listening! Go ahead and speak - I'm here to help with whatever you need."
+            ConversationState.PROCESSING -> "I'm thinking about what you said... just a moment please."
+            ConversationState.RESPONDING -> "Let me help you with that..."
+            ConversationState.ERROR -> "I'm having some trouble right now. Let's try again in a moment."
+        }
+    }
+    
+    /**
+     * Get connection status message for elderly users
+     */
+    fun getConnectionMessage(): String {
+        return when (uiState.value.connectionStatus) {
+            ConnectionStatus.DISCONNECTED -> "Not connected"
+            ConnectionStatus.CONNECTING -> "Connecting..."
+            ConnectionStatus.CONNECTED -> "Connected and ready to talk!"
+            ConnectionStatus.ERROR -> "Connection problem - let's try again"
+        }
+    }
+    
+    /**
+     * Get microphone status for accessibility
+     */
+    fun getMicrophoneStatus(): String {
+        return if (_isMicrophoneMuted.value) {
+            "Microphone is muted - press to unmute and speak"
+        } else {
+            "Microphone is active - I can hear you"
+        }
+    }
+    
+    /**
+     * Check if voice conversation is available
+     */
+    fun isVoiceConversationAvailable(): Boolean {
+        // Check if necessary permissions are granted and service is configured
+        return try {
+            serviceFactory.isServiceConfigured()
+        } catch (e: Exception) {
+            false
+        }
+    }
+    
+    override fun onCleared() {
+        super.onCleared()
+        // Clean up service when ViewModel is destroyed
+        serviceFactory.destroyService()
+    }
+}
+
+/**
+ * UI state data class for the live streaming interface
+ */
+data class LiveUiState(
+    val conversationState: ConversationState = ConversationState.IDLE,
+    val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+    val isProcessing: Boolean = false,
+    val isMicrophoneMuted: Boolean = false,
+    val errorMessage: String? = null,
+    val sessionTimeoutWarning: Boolean = false,
+    val canStartConversation: Boolean = true,
+    val canStopConversation: Boolean = false,
+    val showMicrophoneButton: Boolean = false,
+    val showProcessingIndicator: Boolean = false,
+    val isConnected: Boolean = false
+)

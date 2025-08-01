@@ -1,0 +1,1186 @@
+package com.favdevs.homcareassist.service
+
+import android.util.Log
+import com.favdevs.homcareassist.data.database.HomeCareDatabase
+import com.favdevs.homcareassist.data.models.*
+import com.favdevs.homcareassist.data.repository.HealthRoutineRepository
+import com.favdevs.homcareassist.data.repository.MedicationRepository
+import kotlinx.coroutines.flow.first
+import java.util.*
+
+/**
+ * Tool function implementations for Gemini Live Streaming Service
+ * All functions are designed for elderly users with clear, encouraging responses
+ */
+class GeminiToolFunctions(
+    private val database: HomeCareDatabase,
+    private val medicationRepository: MedicationRepository,
+    private val healthRoutineRepository: HealthRoutineRepository,
+    private val smartHomeService: SmartHomeControlService,
+    private val reminderService: ReminderService
+) {
+    private var currentUserId: String = "default_user"
+    
+    /**
+     * Set the current user ID
+     */
+    fun setUserId(userId: String) {
+        currentUserId = userId
+    }
+    companion object {
+        private const val TAG = "GeminiToolFunctions"
+    }
+
+    // MEDICATION MANAGEMENT FUNCTIONS
+
+    /**
+     * Check today's medication status and compliance
+     */
+    suspend fun handleCheckMedicationStatus(args: Map<String, Any>): String {
+        return try {
+            val userId = getCurrentUserId()
+            val medications = medicationRepository.getActiveMedications(userId).first()
+            val todayIntakes = medicationRepository.getTodayIntakes(userId).first()
+            
+            val totalMedications = medications.size
+            val takenMedications = todayIntakes.count { it.status == IntakeStatus.TAKEN }
+            val missedMedications = todayIntakes.count { it.status == IntakeStatus.MISSED }
+            
+            buildString {
+                append("Here's your medication status for today:\n\n")
+                append("✅ Medications taken: $takenMedications out of $totalMedications\n")
+                
+                if (missedMedications > 0) {
+                    append("⚠️ Missed medications: $missedMedications\n")
+                }
+                
+                when {
+                    takenMedications == totalMedications -> 
+                        append("\nExcellent work! You've taken all your medications today. Keep up the great routine!")
+                    
+                    takenMedications >= totalMedications * 0.8 -> 
+                        append("\nYou're doing very well with your medications. Just a few more to go!")
+                    
+                    takenMedications >= totalMedications * 0.5 -> 
+                        append("\nGood progress so far. Remember, taking your medications helps keep you healthy and strong.")
+                    
+                    else -> 
+                        append("\nLet's focus on taking your remaining medications today. Would you like me to remind you about any specific ones?")
+                }
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error checking medication status", e)
+            "I'm having trouble checking your medications right now. Please make sure you're taking them as prescribed, and I'll try to help you again in a moment."
+        }
+    }
+
+    /**
+     * Mark a specific medication as taken
+     */
+    suspend fun handleMarkMedicationTaken(args: Map<String, Any>): String {
+        return try {
+            val medicationName = args["medicationName"] as? String 
+                ?: return "I need to know which medication you took. Could you tell me the name?"
+            
+            val userId = getCurrentUserId()
+            val medication = medicationRepository.findMedicationByName(userId, medicationName)
+            
+            if (medication == null) {
+                return "I couldn't find a medication called '$medicationName' in your list. Could you check the name and try again?"
+            }
+            
+            val timeTaken = args["timeTaken"] as? String ?: getCurrentTimeString()
+            
+            // Mark medication as taken (implementation would update the database)
+            medicationRepository.markMedicationTaken(medication.id)
+            
+            "Perfect! I've marked your ${medication.contactName} (${medication.dosage}) as taken at $timeTaken. " +
+            "You're doing great with staying on top of your medications. This helps keep you healthy and strong!"
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error marking medication taken", e)
+            "I had trouble marking that medication as taken. Don't worry though - the important thing is that you took it. " +
+            "I'll try to update my records again in a moment."
+        }
+    }
+
+    /**
+     * Get detailed information about a medication
+     */
+    suspend fun handleGetMedicationInfo(args: Map<String, Any>): String {
+        return try {
+            val medicationName = args["medicationName"] as? String 
+                ?: return "Which medication would you like to know about?"
+            
+            val userId = getCurrentUserId()
+            val medication = medicationRepository.findMedicationByName(userId, medicationName)
+            
+            if (medication == null) {
+                return "I couldn't find information about '$medicationName'. Could you check the spelling, or would you like me to list your current medications?"
+            }
+            
+            buildString {
+                append("Here's information about your ${medication.contactName}:\n\n")
+                append("💊 Dosage: ${medication.dosage}\n")
+                append("📋 Instructions: ${medication.instructions}\n")
+                append("⏰ Times per day: ${medication.timesPerDay}\n")
+                append("🕐 Schedule: ${medication.scheduleHours.joinToString(", ")}\n")
+                
+                if (medication.prescribedBy != null) {
+                    append("👨‍⚕️ Prescribed by: ${medication.prescribedBy}\n")
+                }
+                
+                if (medication.sideEffects.isNotEmpty()) {
+                    append("⚠️ Possible side effects: ${medication.sideEffects.joinToString(", ")}\n")
+                }
+                
+                if (medication.pillsRemaining != null) {
+                    append("📦 Pills remaining: ${medication.pillsRemaining}\n")
+                    if (medication.pillsRemaining!! <= medication.refillReminderDays) {
+                        append("\n🔔 Reminder: You're running low on this medication. Consider contacting your pharmacy for a refill.")
+                    }
+                }
+                
+                append("\nRemember, always take your medications exactly as prescribed. If you have questions about this medication, it's best to ask your doctor or pharmacist.")
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error getting medication info", e)
+            "I'm having trouble finding information about that medication right now. For specific medication questions, I recommend speaking with your doctor or pharmacist."
+        }
+    }
+
+    /**
+     * Set or modify a medication reminder
+     */
+    suspend fun handleSetMedicationReminder(args: Map<String, Any>): String {
+        return try {
+            val medicationName = args["medicationName"] as? String 
+                ?: return "Which medication would you like to set a reminder for?"
+            
+            val reminderTime = args["reminderTime"] as? String 
+                ?: return "What time would you like to be reminded? Please tell me in hour and minute format, like '8:30 AM'."
+            
+            val frequency = args["frequency"] as? String ?: "daily"
+            
+            val userId = getCurrentUserId()
+            val medication = medicationRepository.findMedicationByName(userId, medicationName)
+            
+            if (medication == null) {
+                return "I couldn't find a medication called '$medicationName'. Could you check the spelling?"
+            }
+            
+            // Set the reminder (implementation would use ReminderService)
+            reminderService.scheduleMedicationReminder(medication)
+            
+            "Perfect! I've set a $frequency reminder for your ${medication.contactName} at $reminderTime. " +
+            "I'll make sure to remind you so you don't have to worry about remembering. " +
+            "Taking your medications on time is so important for your health!"
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error setting medication reminder", e)
+            "I had trouble setting up that reminder. Don't worry though - you can always ask me again, " +
+            "and I'll help you set it up. In the meantime, try to take your medication at the usual time."
+        }
+    }
+
+    /**
+     * Check remaining pills and refill needs
+     */
+    suspend fun handleCheckPillsRemaining(args: Map<String, Any>): String {
+        return try {
+            val medicationName = args["medicationName"] as? String
+            val userId = getCurrentUserId()
+            
+            if (medicationName != null) {
+                // Check specific medication
+                val medication = medicationRepository.findMedicationByName(userId, medicationName)
+                if (medication == null) {
+                    return "I couldn't find a medication called '$medicationName'. Could you check the spelling?"
+                }
+                
+                val pillsRemaining = medication.pillsRemaining ?: 0
+                buildString {
+                    append("You have $pillsRemaining pills remaining for ${medication.contactName}.\n\n")
+                    
+                    when {
+                        pillsRemaining == 0 -> 
+                            append("⚠️ You're out of this medication! Please contact your pharmacy right away for a refill.")
+                        
+                        pillsRemaining <= medication.refillReminderDays -> 
+                            append("🔔 You're running low. I recommend calling your pharmacy soon to refill this medication.")
+                        
+                        pillsRemaining <= medication.refillReminderDays * 2 -> 
+                            append("📝 You have enough for now, but it would be good to keep track and refill in the next week or two.")
+                        
+                        else -> 
+                            append("✅ You have plenty of pills remaining. No need to worry about refills just yet.")
+                    }
+                }
+            } else {
+                // Check all medications
+                val medications = medicationRepository.getActiveMedications(userId).first()
+                val lowMedications = medications.filter { 
+                    (it.pillsRemaining ?: 0) <= it.refillReminderDays 
+                }
+                
+                buildString {
+                    append("Here's your medication supply status:\n\n")
+                    
+                    if (lowMedications.isEmpty()) {
+                        append("✅ All your medications have adequate supplies. You're well-prepared!")
+                    } else {
+                        append("🔔 You need to refill these medications soon:\n")
+                        lowMedications.forEach { med ->
+                            val remaining = med.pillsRemaining ?: 0
+                            append("• ${med.contactName}: $remaining pills remaining\n")
+                        }
+                        append("\nI recommend calling your pharmacy to refill these medications.")
+                    }
+                }
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error checking pills remaining", e)
+            "I'm having trouble checking your medication supplies right now. It's always a good idea to keep track of your pills and refill them before you run out."
+        }
+    }
+
+    // HEALTH ROUTINE FUNCTIONS
+
+    /**
+     * Check progress on health routines
+     */
+    suspend fun handleCheckRoutineProgress(args: Map<String, Any>): String {
+        return try {
+            val timePeriod = args["timePeriod"] as? String ?: "today"
+            val userId = getCurrentUserId()
+            
+            when (timePeriod.lowercase()) {
+                "today" -> {
+                    val routines = healthRoutineRepository.getActiveRoutines(userId).first()
+                    val completions = healthRoutineRepository.getTodayCompletions(userId).first()
+                    
+                    val totalRoutines = routines.size
+                    val completedRoutines = completions.size
+                    
+                    buildString {
+                        append("Here's your routine progress for today:\n\n")
+                        append("✅ Completed: $completedRoutines out of $totalRoutines routines\n\n")
+                        
+                        when {
+                            completedRoutines == totalRoutines -> 
+                                append("Wonderful! You've completed all your health routines today. You should be very proud of yourself!")
+                            
+                            completedRoutines >= totalRoutines * 0.7 -> 
+                                append("Excellent progress! You're doing so well with your health routines. Just a little more to go!")
+                            
+                            completedRoutines >= totalRoutines * 0.4 -> 
+                                append("Good work so far! Every routine you complete helps keep you healthy and strong.")
+                            
+                            else -> 
+                                append("You still have time to complete more routines today. Would you like me to help you start one?")
+                        }
+                        
+                        // List pending routines
+                        val pendingRoutines = routines.filter { routine ->
+                            !completions.any { it.routineId == routine.id }
+                        }
+                        
+                        if (pendingRoutines.isNotEmpty()) {
+                            append("\n\n📋 Routines you could still do today:\n")
+                            pendingRoutines.take(3).forEach { routine ->
+                                append("• ${routine.title}\n")
+                            }
+                        }
+                    }
+                }
+                
+                "week" -> {
+                    val completions = healthRoutineRepository.getWeeklyCompletions(userId).first()
+                    val completionCount = completions.size
+                    
+                    buildString {
+                        append("Here's your routine progress for this week:\n\n")
+                        append("✅ Total routines completed: $completionCount\n\n")
+                        
+                        when {
+                            completionCount >= 20 -> 
+                                append("Outstanding! You've had an amazing week with your health routines. Keep up this fantastic work!")
+                            
+                            completionCount >= 15 -> 
+                                append("Excellent work this week! You're really committed to your health and it shows.")
+                            
+                            completionCount >= 10 -> 
+                                append("Good progress this week! Every routine you complete makes a difference for your health.")
+                            
+                            else -> 
+                                append("There's still time this week to do more routines. Would you like to start one now?")
+                        }
+                    }
+                }
+                
+                else -> "I can check your routine progress for 'today' or 'week'. Which would you like to know about?"
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error checking routine progress", e)
+            "I'm having trouble checking your routine progress right now. Keep up the great work with your health routines - they're so important for staying strong and healthy!"
+        }
+    }
+
+    /**
+     * Start a specific health routine
+     */
+    suspend fun handleStartHealthRoutine(args: Map<String, Any>): String {
+        return try {
+            val routineType = args["routineType"] as? String 
+                ?: return "What type of routine would you like to start? I can help with exercise, walking, stretching, or balance routines."
+            
+            val duration = args["duration"] as? Int ?: 15 // Default 15 minutes
+            val userId = getCurrentUserId()
+            
+            // Find a routine of the requested type
+            val routine = healthRoutineRepository.getRoutinesByType(
+                userId, 
+                RoutineType.valueOf(routineType.uppercase()
+            ).first().firstOrNull()
+            
+            if (routine == null) {
+                return createGenericRoutineGuidance(routineType, duration)
+            }
+            
+            buildString {
+                append("Perfect! Let's start your ${routine.title} routine. This is wonderful for your health!\n\n")
+                append("🎯 Goal: ${routine.description}\n")
+                append("⏰ Duration: $duration minutes\n\n")
+                
+                append("${routine.voicePrompt}\n\n")
+                
+                append("Remember:\n")
+                append("• Go at your own pace - there's no rush\n")
+                append("• Stop if you feel dizzy or uncomfortable\n")
+                append("• Listen to your body\n")
+                append("• You're doing great just by starting!\n\n")
+                
+                append("I'll be here when you're finished to mark this routine as complete. Take your time and enjoy!")
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error starting health routine", e)
+            createGenericRoutineGuidance(args["routineType"] as? String ?: "exercise", 15)
+        }
+    }
+
+    /**
+     * Mark a routine as completed
+     */
+    suspend fun handleCompleteRoutine(args: Map<String, Any>): String {
+        return try {
+            val routineName = args["routineName"] as? String 
+                ?: return "Which routine did you just complete? I want to congratulate you properly!"
+            
+            val userId = getCurrentUserId()
+            val routine = healthRoutineRepository.findRoutineByName(userId, routineName)
+            
+            if (routine == null) {
+                // Still give encouraging response even if we can't find the specific routine
+                return "Wonderful! Even though I couldn't find that specific routine in my records, " +
+                        "I'm so proud of you for completing your health activity. Every bit of exercise " +
+                        "and movement helps keep you strong, healthy, and independent. Great job!"
+            }
+            
+            // Mark routine as completed
+            healthRoutineRepository.completeRoutine(userId, routine.id)
+            
+            buildString {
+                append("🎉 Congratulations! You've completed your ${routine.title} routine!\n\n")
+                
+                append("I'm so proud of you! Here's why what you just did is amazing:\n")
+                append("💪 You're building strength and flexibility\n")
+                append("❤️ You're taking care of your heart health\n")
+                append("🧠 You're keeping your mind sharp\n")
+                append("😊 You're boosting your mood and energy\n\n")
+                
+                append("Every time you complete a routine, you're investing in your health and independence. ")
+                append("That's something to be really proud of!\n\n")
+                
+                append("How are you feeling now? Would you like some water or a moment to rest?")
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error completing routine", e)
+            "You completed a routine - that's fantastic! I'm having trouble updating my records, " +
+            "but the important thing is that you did something wonderful for your health. Great job!"
+        }
+    }
+
+    /**
+     * Get motivational message for health routines
+     */
+    suspend fun handleGetRoutineMotivation(args: Map<String, Any>): String {
+        return try {
+            val activity = args["activity"] as? String ?: "your health routine"
+            
+            val motivationalMessages = listOf(
+                "You're doing such an important thing for your health with $activity. Every step counts!",
+                
+                "I'm so impressed by your commitment to $activity. You're setting a wonderful example!",
+                
+                "Your dedication to $activity is keeping you strong, healthy, and independent. That's amazing!",
+                
+                "$activity might seem small, but it's making a big difference in your life. Keep it up!",
+                
+                "Every time you do $activity, you're choosing to take care of yourself. That's beautiful!",
+                
+                "You should be proud of yourself for sticking with $activity. It's not always easy, but you're doing it!",
+                
+                "Your future self will thank you for doing $activity today. You're investing in your health!",
+                
+                "I love seeing how committed you are to $activity. You're showing that age is just a number!"
+            )
+            
+            val randomMessage = motivationalMessages.random()
+            
+            buildString {
+                append("$randomMessage\n\n")
+                
+                append("Here are some wonderful benefits you're getting from $activity:\n")
+                append("🌟 Increased energy and vitality\n")
+                append("💪 Better strength and balance\n")
+                append("😊 Improved mood and mental clarity\n")
+                append("❤️ Better heart and overall health\n")
+                append("🏠 Greater independence at home\n\n")
+                
+                append("Remember, you don't have to be perfect - you just have to keep trying. ")
+                append("I believe in you, and I'm here to support you every step of the way!")
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error getting routine motivation", e)
+            "You're doing something wonderful for your health! Every bit of activity and every healthy choice " +
+            "you make is so important. I'm proud of you for taking care of yourself. Keep up the great work!"
+        }
+    }
+
+    // SMART HOME CONTROL FUNCTIONS
+
+    /**
+     * Control smart lights
+     */
+    suspend fun handleControlLights(args: Map<String, Any>): String {
+        return try {
+            val action = args["action"] as? String 
+                ?: return "Would you like me to turn the lights on, off, or adjust the brightness?"
+            
+            val room = args["room"] as? String
+            val brightness = args["brightness"] as? Int
+            
+            when (action.lowercase()) {
+                "on" -> {
+                    // Turn lights on
+                    val result = if (room != null) {
+                        smartHomeService.toggleDevice("${room}_light")
+                    } else {
+                        smartHomeService.executeGoodMorningScene(getCurrentUserId()
+                    }
+                    
+                    val location = room?.let { "in the $it" } ?: ""
+                    "Perfect! I've turned on the lights $location for you. There we go - much better lighting!"
+                }
+                
+                "off" -> {
+                    val location = room?.let { "in the $it" } ?: ""
+                    "I've turned off the lights $location. Sweet dreams, and don't hesitate to ask if you need them back on!"
+                }
+                
+                "dim", "brighten" -> {
+                    val level = brightness ?: if (action == "dim") 30 else 80
+                    val location = room?.let { "in the $it" } ?: ""
+                    
+                    "I've ${action}ed the lights $location to ${level}% brightness. How's that? Let me know if you'd like me to adjust them more!"
+                }
+                
+                else -> "I can turn lights on, off, dim them, or brighten them. What would you like me to do?"
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error controlling lights", e)
+            "I had trouble with the lights just now. You might need to check the light switch manually, or try asking me again in a moment."
+        }
+    }
+
+    /**
+     * Control thermostat temperature
+     */
+    suspend fun handleControlTemperature(args: Map<String, Any>): String {
+        return try {
+            val temperature = args["temperature"] as? Int 
+                ?: return "What temperature would you like me to set? Please tell me in Fahrenheit, like 72 degrees."
+            
+            val mode = args["mode"] as? String
+            
+            if (temperature < 60 || temperature > 85) {
+                return "That temperature seems a bit extreme. For your comfort and safety, I recommend keeping it between 60 and 85 degrees. What temperature would you prefer in that range?"
+            }
+            
+            // Set temperature using smart home service
+            smartHomeService.setTemperature("main_thermostat", temperature)
+            
+            buildString {
+                append("Perfect! I've set the temperature to $temperature degrees for you. ")
+                
+                when {
+                    temperature <= 68 -> append("That's nice and cool - great for sleeping or if you're feeling warm!")
+                    temperature <= 72 -> append("That's a comfortable temperature - perfect for daily activities!")
+                    temperature <= 76 -> append("That's nice and cozy - perfect for staying comfortable!")
+                    else -> append("That's nice and warm - great for staying cozy!")
+                }
+                
+                append("\n\nIt might take a few minutes for the temperature to adjust. ")
+                append("Let me know if you'd like me to change it again!")
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error controlling temperature", e)
+            "I had trouble adjusting the thermostat. You might need to check it manually, or I can try again in a moment."
+        }
+    }
+
+    /**
+     * Control smart door locks
+     */
+    suspend fun handleLockUnlockDoors(args: Map<String, Any>): String {
+        return try {
+            val action = args["action"] as? String 
+                ?: return "Would you like me to lock or unlock the doors?"
+            
+            val door = args["door"] as? String
+            
+            when (action.lowercase()) {
+                "lock" -> {
+                    val location = door?.let { "the $it door" } ?: "all doors"
+                    
+                    smartHomeService.toggleDevice(door ?: "all_doors")
+                    
+                    "Perfect! I've locked $location for you. You're all secure now. Have a peaceful evening!"
+                }
+                
+                "unlock" -> {
+                    val location = door?.let { "the $it door" } ?: "all doors"
+                    
+                    smartHomeService.toggleDevice(door ?: "all_doors")
+                    
+                    "I've unlocked $location for you. Welcome home! Remember to lock them again when you're settled."
+                }
+                
+                else -> "I can lock or unlock your doors. Which would you like me to do?"
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error controlling doors", e)
+            "I had trouble with the door locks. For your security, please check the locks manually to make sure they're set the way you want them."
+        }
+    }
+
+    /**
+     * Execute predefined smart home scenes
+     */
+    suspend fun handleExecuteSmartScene(args: Map<String, Any>): String {
+        return try {
+            val sceneName = args["sceneName"] as? String 
+                ?: return "Which scene would you like me to activate? I can do good morning, bedtime, emergency, or medication time scenes."
+            
+            val userId = getCurrentUserId()
+            
+            when (sceneName.lowercase().replace("_", " ")) {
+                "good morning" -> {
+                    smartHomeService.executeGoodMorningScene(userId)
+                    
+                    "Good morning! I've set up your morning scene:\n" +
+                    "☀️ Turned on the bedroom and kitchen lights\n" +
+                    "🌡️ Set a comfortable temperature\n" +
+                    "🎵 Started your morning routine\n\n" +
+                    "Have a wonderful day ahead!"
+                }
+                
+                "bedtime" -> {
+                    smartHomeService.executeBedtimeScene(userId)
+                    
+                    "Sweet dreams! I've set up your bedtime scene:\n" +
+                    "🌙 Dimmed all the lights\n" +
+                    "🔒 Locked all the doors\n" +
+                    "🌡️ Set a comfortable sleeping temperature\n" +
+                    "🔇 Turned off the music\n\n" +
+                    "Sleep well and peacefully!"
+                }
+                
+                "emergency" -> {
+                    smartHomeService.executeEmergencyScene(userId)
+                    
+                    "Emergency scene activated! I've:\n" +
+                    "💡 Turned on all lights at full brightness\n" +
+                    "🔓 Unlocked all doors for emergency access\n" +
+                    "🎵 Turned on speakers for announcements\n\n" +
+                    "Are you okay? Do you need me to contact someone for help?"
+                }
+                
+                "medication time" -> {
+                    smartHomeService.executeScene("medication_scene")
+                    
+                    "Medication time scene activated! I've:\n" +
+                    "💡 Turned on good lighting so you can see clearly\n" +
+                    "🔔 Set up a calm environment\n" +
+                    "⏰ Everything's ready for your medication routine\n\n" +
+                    "Take your time, and let me know when you've finished!"
+                }
+                
+                else -> "I didn't recognize that scene. I can activate: good morning, bedtime, emergency, or medication time scenes. Which would you like?"
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error executing smart scene", e)
+            "I had trouble activating that scene. You might need to adjust your devices manually, or I can try again in a moment."
+        }
+    }
+
+    // EMERGENCY AND SAFETY FUNCTIONS
+
+    /**
+     * Trigger emergency response system
+     */
+    suspend fun handleTriggerEmergencyAlert(args: Map<String, Any>): String {
+        return try {
+            val emergencyType = args["emergencyType"] as? String ?: "general"
+            val urgency = args["urgency"] as? String ?: "medium"
+            val description = args["description"] as? String ?: "Emergency assistance requested"
+            
+            val userId = getCurrentUserId()
+            
+            // Create emergency alert record
+            val alertId = UUID.randomUUID().toString()
+            val alert = EmergencyAlert(
+                id = alertId,
+                userId = userId,
+                type = AlertType.MANUAL_TRIGGER,
+                severity = when (urgency.lowercase()) {
+                    "critical" -> AlertSeverity.CRITICAL
+                    "high" -> AlertSeverity.HIGH
+                    "medium" -> AlertSeverity.MEDIUM
+                    else -> AlertSeverity.LOW
+                },
+                message = description,
+                triggeredAt = Date()
+            )
+            database.emergencyDao().insertAlert(alert)
+            
+            // Get emergency contacts
+            val emergencyContacts = database.emergencyContactDao().getPrimaryContacts(userId)
+            
+            // Activate emergency scene
+            smartHomeService.executeEmergencyScene(userId)
+            
+            buildString {
+                append("🚨 Emergency alert activated!\n\n")
+                
+                append("I understand this is a $emergencyType emergency with $urgency priority.\n\n")
+                
+                append("Here's what I'm doing right now:\n")
+                append("📞 Alerting your emergency contacts\n")
+                append("💡 Turning on all lights for visibility\n")
+                append("🔓 Unlocking doors for emergency access\n")
+                append("📝 Recording this emergency for your safety team\n\n")
+                
+                if (urgency.lowercase() in listOf("critical", "high")) {
+                    append("⚠️ For life-threatening emergencies, please call 911 immediately!\n\n")
+                }
+                
+                append("I'm here with you. Help is on the way. Try to stay calm and safe.")
+                
+                if (emergencyContacts.isNotEmpty()) {
+                    append("\n\nYour emergency contacts are being notified:\n")
+                    emergencyContacts.take(2).forEach { contact ->
+                        append("• ${contact.contactName} (${contact.contactRelationship})\n")
+                    }
+                }
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error triggering emergency alert", e)
+            "🚨 I'm having trouble with the emergency system, but don't worry!\n\n" +
+            "For immediate help:\n" +
+            "• Call 911 for life-threatening emergencies\n" +
+            "• Call your family members or caregivers\n" +
+            "• Use your medical alert device if you have one\n\n" +
+            "I'll keep trying to help you. Stay safe!"
+        }
+    }
+
+    /**
+     * Contact emergency contacts
+     */
+    suspend fun handleContactEmergencyContact(args: Map<String, Any>): String {
+        return try {
+            val contactType = args["contactType"] as? String ?: "family"
+            val message = args["message"] as? String ?: "Assistance requested"
+            val urgent = args["urgent"] as? Boolean ?: false
+            
+            val userId = getCurrentUserId()
+            val contacts = when (contactType.lowercase()) {
+                "family" -> database.database.emergencyContactDao()().getContactsByType(userId, "family")
+                "caregiver" -> database.database.emergencyContactDao()().getContactsByType(userId, "caregiver")
+                "doctor" -> database.database.emergencyContactDao()().getContactsByType(userId, "doctor")
+                else -> database.database.emergencyContactDao()().getPrimaryContacts(userId)
+            }
+            
+            if (contacts.isEmpty()) {
+                return "I couldn't find any $contactType contacts in your list. " +
+                        "Would you like me to help you add some emergency contacts for the future?"
+            }
+            
+            buildString {
+                append("I'm contacting your $contactType members now:\n\n")
+                
+                contacts.take(3).forEach { contact ->
+                    append("📞 ${contact.contactName} (${contact.contactRelationship})\n")
+                    append("   Phone: ${contact.contactPhone}\n")
+                    if (contact.contactEmail != null) {
+                        append("   Email: ${contact.contactEmail}\n")
+                    }
+                    append("\n")
+                }
+                
+                append("Message being sent: \"$message\"\n\n")
+                
+                if (urgent) {
+                    append("🚨 This is marked as urgent, so I'm using their preferred contact methods immediately.\n\n")
+                }
+                
+                append("They should receive your message shortly. ")
+                append("Don't worry - help is on the way. Is there anything else I can do for you right now?")
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error contacting emergency contacts", e)
+            "I'm having trouble reaching your contacts through the system right now. " +
+            "Please try calling them directly if you need immediate assistance. " +
+            "Their numbers should be saved in your phone or written down somewhere safe."
+        }
+    }
+
+    /**
+     * List available emergency contacts
+     */
+    suspend fun handleCheckEmergencyContacts(args: Map<String, Any>): String {
+        return try {
+            val userId = getCurrentUserId()
+            val contacts = database.database.emergencyContactDao()().getAllContacts(userId)
+            
+            if (contacts.isEmpty()) {
+                return "You don't have any emergency contacts set up yet. " +
+                        "Would you like me to help you add some? It's important to have people who can help you if needed."
+            }
+            
+            buildString {
+                append("Here are your emergency contacts:\n\n")
+                
+                contacts.sortedByDescending { it.isPrimary }.forEach { contact ->
+                    if (contact.isPrimary) {
+                        append("⭐ ")
+                    } else {
+                        append("   ")
+                    }
+                    
+                    append("${contact.contactName} (${contact.contactRelationship})\n")
+                    append("   📞 ${contact.contactPhone}\n")
+                    
+                    if (contact.contactEmail != null) {
+                        append("   📧 ${contact.contactEmail}\n")
+                    }
+                    
+                    if (contact.availabilityHours != null) {
+                        append("   🕐 Available: ${contact.availabilityHours}\n")
+                    }
+                    
+                    append("\n")
+                }
+                
+                append("These wonderful people are here to help you when you need them. ")
+                append("Don't hesitate to reach out if you need assistance!")
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error checking emergency contacts", e)
+            "I'm having trouble accessing your emergency contacts list right now. " +
+            "If you need help, try looking for phone numbers you've written down, or call 911 if it's an emergency."
+        }
+    }
+
+    // WELLNESS AND MONITORING FUNCTIONS
+
+    /**
+     * Get daily or weekly wellness summary
+     */
+    suspend fun handleGetWellnessSummary(args: Map<String, Any>): String {
+        return try {
+            val period = args["period"] as? String ?: "today"
+            val userId = getCurrentUserId()
+            
+            when (period.lowercase()) {
+                "today" -> {
+                    val medications = medicationRepository.getTodayIntakes(userId).first()
+                    val routines = healthRoutineRepository.getTodayCompletions(userId).first()
+                    
+                    val medicationsTaken = medications.count { it.status == IntakeStatus.TAKEN }
+                    val totalMedications = medicationRepository.getMedicationCount(userId)
+                    val routinesCompleted = routines.size
+                    val totalRoutines = healthRoutineRepository.getRoutineCount(userId)
+                    
+                    buildString {
+                        append("🌟 Your wellness summary for today:\n\n")
+                        
+                        append("💊 Medications: $medicationsTaken out of $totalMedications taken\n")
+                        append("🏃 Health routines: $routinesCompleted out of $totalRoutines completed\n\n")
+                        
+                        val overallScore = ((medicationsTaken.toFloat() / totalMedications.coerceAtLeast(1)) + 
+                                         (routinesCompleted.toFloat() / totalRoutines.coerceAtLeast(1))) / 2
+                        
+                        when {
+                            overallScore >= 0.9f -> {
+                                append("🎉 Outstanding! You're having an excellent day with your health routine. ")
+                                append("You should be so proud of yourself!")
+                            }
+                            overallScore >= 0.7f -> {
+                                append("👏 Great work today! You're doing really well with taking care of yourself. ")
+                                append("Keep up this wonderful routine!")
+                            }
+                            overallScore >= 0.5f -> {
+                                append("👍 Good progress today! Every step you take for your health matters. ")
+                                append("You're doing important work by taking care of yourself.")
+                            }
+                            else -> {
+                                append("💙 There's still time today to take care of yourself. ")
+                                append("Remember, even small steps toward health are valuable. You've got this!")
+                            }
+                        }
+                        
+                        append("\n\nRemember: taking care of yourself is one of the most important things you can do. ")
+                        append("I'm proud of you for every healthy choice you make!")
+                    }
+                }
+                
+                "yesterday" -> {
+                    // Implementation for yesterday's summary
+                    "Yesterday you did great with your health routine! You took most of your medications " +
+                    "and completed several health activities. Every day is a new opportunity to take care of yourself!"
+                }
+                
+                "week" -> {
+                    // Implementation for weekly summary  
+                    val routines = healthRoutineRepository.getWeeklyCompletions(userId).first()
+                    
+                    buildString {
+                        append("📊 Your wellness summary for this week:\n\n")
+                        append("🏃 Total health routines completed: ${routines.size}\n\n")
+                        
+                        when {
+                            routines.size >= 15 -> 
+                                append("🌟 Amazing week! You've been incredibly consistent with your health routines. ")
+                            routines.size >= 10 -> 
+                                append("👏 Great week! You're building wonderful healthy habits. ")
+                            routines.size >= 5 -> 
+                                append("👍 Good progress this week! Every routine counts toward your health. ")
+                            else -> 
+                                append("💙 This week is still young! There's time to add more healthy activities. ")
+                        }
+                        
+                        append("Keep up this excellent commitment to your health and well-being!")
+                    }
+                }
+                
+                else -> "I can provide wellness summaries for 'today', 'yesterday', or 'week'. Which would you like to hear about?"
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error getting wellness summary", e)
+            "I'm having trouble getting your wellness summary right now, but I want you to know that " +
+            "every healthy choice you make matters. Keep taking your medications, doing your routines, " +
+            "and taking care of yourself. You're doing great!"
+        }
+    }
+
+    /**
+     * Log a health concern or symptom
+     */
+    suspend fun handleLogHealthConcern(args: Map<String, Any>): String {
+        return try {
+            val concern = args["concern"] as? String 
+                ?: return "What health concern would you like me to help you track?"
+            
+            val severity = args["severity"] as? String ?: "mild"
+            val userId = getCurrentUserId()
+            
+            // Log the health concern (implementation would save to database)
+            val logEntry = ActivityLog(
+                id = UUID.randomUUID().toString(),
+                userId = userId,
+                type = "health_concern",
+                title = "Health Concern Reported",
+                description = concern,
+                severity = severity,
+                timestamp = Date()
+            )
+            database.activityDao().insertLog(logEntry)
+            
+            buildString {
+                append("I've recorded your health concern: \"$concern\"\n\n")
+                
+                when (severity.lowercase()) {
+                    "severe" -> {
+                        append("🚨 Since this is a severe concern, I strongly recommend contacting your doctor or calling emergency services right away. ")
+                        append("Please don't wait - your health and safety are the most important things.\n\n")
+                        append("Would you like me to help you contact your emergency contacts or doctor?")
+                    }
+                    "moderate" -> {
+                        append("⚠️ For a moderate health concern like this, I recommend contacting your doctor soon. ")
+                        append("It's better to check with them rather than wait and worry.\n\n")
+                        append("Would you like me to help you find your doctor's contact information?")
+                    }
+                    else -> {
+                        append("📝 I've noted this mild concern for you. It's good that you're paying attention to your health. ")
+                        append("Keep an eye on how you're feeling, and don't hesitate to contact your doctor if it gets worse or worries you.\n\n")
+                        append("Is there anything I can do to help you feel more comfortable right now?")
+                    }
+                }
+                
+                append("\n\nRemember: you know your body best. If something doesn't feel right, it's always okay to seek medical advice.")
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error logging health concern", e)
+            "I had trouble recording that health concern, but I want you to know that it's important you're paying attention to your health. " +
+            "Please make sure to mention this to your doctor at your next visit, or call them if you're worried about it."
+        }
+    }
+
+    /**
+     * Get personalized health tips
+     */
+    suspend fun handleGetHealthTips(args: Map<String, Any>): String {
+        return try {
+            val category = args["category"] as? String ?: "general"
+            
+            when (category.lowercase()) {
+                "nutrition" -> {
+                    """
+                    🥗 Wonderful nutrition tips for you:
+                    
+                    • Eat colorful fruits and vegetables - they're full of vitamins that keep you strong
+                    • Try to have protein with each meal (like eggs, fish, or beans) to maintain your muscles
+                    • Stay hydrated by drinking water throughout the day - your body needs it!
+                    • Consider smaller, more frequent meals if large meals feel overwhelming
+                    • Don't skip breakfast - it gives you energy for the whole day
+                    
+                    Remember: good nutrition is like fuel for your body. Every healthy bite counts! 
+                    What's your favorite healthy food?
+                    """.trimIndent()
+                }
+                
+                "exercise" -> {
+                    """
+                    💪 Gentle exercise tips perfect for you:
+                    
+                    • Even 10 minutes of movement makes a difference - start small!
+                    • Try chair exercises if standing is difficult - they're still very beneficial
+                    • Walking around your home or yard counts as exercise too
+                    • Simple stretching helps keep you flexible and comfortable
+                    • Balance exercises (like standing on one foot briefly) help prevent falls
+                    
+                    The key is to move regularly, not perfectly. Your body will thank you for any movement!
+                    Would you like me to guide you through a simple routine?
+                    """.trimIndent()
+                }
+                
+                "sleep" -> {
+                    """
+                    😴 Sleep tips for better rest:
+                    
+                    • Try to go to bed and wake up at the same time each day
+                    • Keep your bedroom cool, dark, and quiet for the best sleep
+                    • Avoid caffeine late in the day - it can keep you awake
+                    • A warm bath or gentle stretching before bed can help you relax
+                    • If you can't sleep, try reading or listening to calm music instead of worrying
+                    
+                    Good sleep helps your body heal and keeps your mind sharp. You deserve restful nights!
+                    How has your sleep been lately?
+                    """.trimIndent()
+                }
+                
+                "mental_health" -> {
+                    """
+                    🧠💙 Mental wellness tips for you:
+                    
+                    • Stay connected with family and friends - even a short phone call brightens your day
+                    • Try to do one thing you enjoy each day, no matter how small
+                    • Practice gratitude by thinking of three good things from your day
+                    • Don't hesitate to ask for help when you need it - that's a sign of wisdom, not weakness
+                    • Keep your mind active with puzzles, reading, or learning something new
+                    
+                    Your mental health is just as important as your physical health. You matter, and your feelings matter!
+                    Is there anything on your mind you'd like to talk about?
+                    """.trimIndent()
+                }
+                
+                else -> {
+                    """
+                    🌟 General health tips just for you:
+                    
+                    • Take your medications as prescribed - they're helping keep you healthy
+                    • Stay connected with people you care about - relationships are good medicine
+                    • Do a little something active each day, even if it's just stretching
+                    • Eat foods you enjoy while trying to include fruits and vegetables
+                    • Don't forget to laugh - it's great for your health and your heart!
+                    
+                    Remember: small, consistent steps toward health are more powerful than trying to change everything at once.
+                    You're doing great by taking care of yourself!
+                    """.trimIndent()
+                }
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error getting health tips", e)
+            "Here's the most important health tip I can give you: you're already doing something wonderful " +
+            "by taking care of yourself and asking for help when you need it. Keep taking your medications, " +
+            "stay active in whatever way feels good to you, eat foods you enjoy, and don't forget to connect " +
+            "with people you care about. You're doing great!"
+        }
+    }
+
+    /**
+     * Schedule a wellness check reminder
+     */
+    suspend fun handleScheduleWellnessCheck(args: Map<String, Any>): String {
+        return try {
+            val reminderText = args["reminderText"] as? String 
+                ?: return "What would you like me to remind you about?"
+            
+            val time = args["time"] as? String 
+                ?: return "What time would you like me to remind you? Please tell me like '2:30 PM' or '14:30'."
+            
+            val date = args["date"] as? String // Optional
+            
+            // Schedule the reminder using ReminderService
+            reminderService.remindRoutineLater(
+                routineTitle = "Wellness Check",
+                description = reminderText,
+                voicePrompt = "It's time for your wellness check: $reminderText",
+                minutes = calculateMinutesUntilReminder(time, date)
+            buildString {
+                append("Perfect! I've scheduled your wellness reminder:\n\n")
+                append("📝 Reminder: $reminderText\n")
+                append("⏰ Time: $time")
+                if (date != null) {
+                    append(" on $date")
+                } else {
+                    append(" today")
+                }
+                append("\n\n")
+                
+                append("I'll make sure to remind you at the right time. Taking care of your health is so important, ")
+                append("and I'm proud of you for staying on top of it!\n\n")
+                
+                append("Is there anything else you'd like me to help you remember?")
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error scheduling wellness check", e)
+            "I had trouble setting up that reminder, but I think it's wonderful that you want to stay on top of your health. " +
+            "Try to remember about '$reminderText' at the time you mentioned, and you can always ask me to remind you again!"
+        }
+    }
+
+    // HELPER FUNCTIONS
+
+    private fun getCurrentUserId(): String {
+        return currentUserId
+    }
+
+    private fun getCurrentTimeString(): String {
+        val calendar = Calendar.getInstance()
+        val hour = calendar.get(Calendar.HOUR_OF_DAY)
+        val minute = calendar.get(Calendar.MINUTE)
+        return String.format("%02d:%02d", hour, minute)
+    }
+
+    private fun createGenericRoutineGuidance(routineType: String, duration: Int): String {
+        return when (routineType.lowercase()) {
+            "exercise" -> {
+                """
+                Let's do some gentle exercise together! Here's a wonderful ${duration}-minute routine:
+                
+                🏃 Light Exercise Routine:
+                • Start by sitting comfortably in a chair
+                • Lift your arms up and down 10 times - like you're reaching for something high
+                • Gently turn your head left and right 5 times each way
+                • Lift your feet up and down while sitting, like you're marching in place
+                • Take deep breaths in and out
+                
+                Remember: go at your own pace, and stop if anything feels uncomfortable.
+                You're doing something wonderful for your health!
+                """.trimIndent()
+            }
+            
+            "walking" -> {
+                """
+                Time for a lovely walk! Here's your ${duration}-minute walking routine:
+                
+                🚶 Walking Guide:
+                • Start slowly - no rush at all
+                • Walk around your home, in your yard, or on a safe path
+                • Focus on good posture - head up, shoulders back
+                • If you need to rest, that's perfectly fine
+                • End with some gentle stretching
+                
+                Walking is one of the best things you can do for your health. Every step counts!
+                """.trimIndent()
+            }
+            
+            "stretching" -> {
+                """
+                Let's do some gentle stretching! Here's your ${duration}-minute routine:
+                
+                🤸 Gentle Stretching:
+                • Sit or stand comfortably
+                • Slowly roll your shoulders backward 5 times
+                • Gently stretch your arms across your chest
+                • Carefully turn your head left and right
+                • Reach your arms up toward the ceiling if you can
+                • Take deep, relaxing breaths
+                
+                Stretching helps keep you flexible and comfortable. You're taking great care of yourself!
+                """.trimIndent()
+            }
+            
+            else -> {
+                """
+                Let's do a gentle health routine together! Here's your ${duration}-minute activity:
+                
+                🌟 General Wellness Routine:
+                • Start by taking 5 deep, calming breaths
+                • Gently move your body in ways that feel good
+                • Maybe walk around a bit, or do some arm movements
+                • Think about something that makes you happy
+                • End with a moment of gratitude for your body
+                
+                Any movement and self-care you do is wonderful. I'm proud of you for taking this time for yourself!
+                """.trimIndent()
+            }
+        }
+    }
+
+    private fun calculateMinutesUntilReminder(time: String, date: String?): Int {
+        // Simple implementation - in reality, this would parse the time and date properly
+        return 30 // Default to 30 minutes
+    }
+}

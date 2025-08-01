@@ -1,0 +1,467 @@
+package com.favdevs.homcareassist.view.homecare
+
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import com.favdevs.homcareassist.auth.GoogleHomeAuthManager
+import com.favdevs.homcareassist.data.database.HomeCareDatabase
+import com.favdevs.homcareassist.service.SmartHomeControlService
+import com.favdevs.homcareassist.service.SmartHomeDiscoveryService
+import com.favdevs.homcareassist.service.SmartSceneService
+import com.favdevs.homcareassist.view.auth.GoogleHomeAuthScreen
+import com.favdevs.homcareassist.view.smarthome.GoogleHomeDeviceSetup
+import com.favdevs.homcareassist.view.smarthome.SmartHomeControlScreen
+import com.favdevs.homcareassist.view.components.ModernBottomNavigation
+import com.favdevs.homcareassist.view.components.BottomNavTab
+import com.favdevs.homcareassist.viewmodel.SmartHomeViewModel
+import com.favdevs.homcareassist.viewmodel.homecare.AIAssistantViewModel
+import com.favdevs.homcareassist.viewmodel.homecare.HealthRoutineViewModel
+
+import com.favdevs.homcareassist.view.onboarding.OnboardingScreen
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.launch
+import com.favdevs.homcareassist.viewmodel.homecare.MedicationViewModel
+import com.favdevs.homcareassist.viewmodel.homecare.VoiceControlViewModel
+import com.favdevs.homcareassist.viewmodel.onboarding.OnboardingViewModel
+import com.favdevs.homcareassist.data.preferences.OnboardingManager
+import com.favdevs.homcareassist.HomeApp
+import com.favdevs.homcareassist.test.GeminiLiveTestScreen
+
+/**
+ * Simple navigation system for HomeCare Assist
+ */
+enum class HomeCareScreen {
+    ONBOARDING,
+    MAIN,
+    MEDICATIONS,
+    ADD_MEDICATION,
+    ROUTINES,
+    ADD_ROUTINE,
+    AI_ASSISTANT,
+    VOICE_CONTROL,
+    SMART_HOME,
+    DEVICE_SETUP,
+    FAMILY
+}
+
+/**
+ * Main navigation composable for HomeCare Assist
+ */
+@Composable
+fun HomeCareNavigation(
+    database: HomeCareDatabase,
+    homeApp: HomeApp,
+    userId: String = "default_user", // For now, using a default user ID
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+
+    // Create OnboardingManager to check completion status
+    val onboardingManager = remember { OnboardingManager(context) }
+    val isOnboardingCompleted by onboardingManager.isOnboardingCompleted.collectAsState()
+
+    // Set initial screen based on onboarding status
+    var currentScreen by remember {
+        mutableStateOf(
+            if (isOnboardingCompleted) HomeCareScreen.MAIN else HomeCareScreen.ONBOARDING
+        )
+    }
+
+    // Bottom navigation state
+    var selectedBottomTab by remember { mutableStateOf(BottomNavTab.HOME) }
+
+    // Create ViewModels with context for reminder functionality
+    val medicationViewModel = remember { MedicationViewModel(database, userId, context) }
+    val healthRoutineViewModel = remember { HealthRoutineViewModel(database, userId, context) }
+    val aiAssistantViewModel = remember { AIAssistantViewModel() }
+    val voiceControlViewModel = remember { VoiceControlViewModel(context) }
+    // Create Google Home Auth Manager using the existing HomeApp instance
+    val googleHomeAuthManager = remember {
+        GoogleHomeAuthManager(homeApp)
+    }
+
+    val onboardingViewModel = remember { OnboardingViewModel(onboardingManager, database, userId, googleHomeAuthManager) }
+
+    // Simple, instant navigation - let animations handle the smoothness
+    val navigateToScreen: (HomeCareScreen) -> Unit = { screen ->
+        currentScreen = screen
+    }
+    
+    // Handle system back button - navigate to main screen instead of exiting app
+    BackHandler(enabled = currentScreen != HomeCareScreen.MAIN) {
+        navigateToScreen(HomeCareScreen.MAIN)
+    }
+    
+    // Modern layout with bottom navigation
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color(0xFF121212)) // Dark background like Google Home
+    ) {
+        // Main content area
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            // Handle onboarding first
+            if (!isOnboardingCompleted) {
+                OnboardingScreen(
+                    viewModel = onboardingViewModel,
+                    onOnboardingComplete = {
+                        // After onboarding completion, navigate to main screen
+                        currentScreen = HomeCareScreen.MAIN
+                        selectedBottomTab = BottomNavTab.HOME
+                    }
+                )
+            } else {
+                // Main app content with smart slide transitions
+                AnimatedContent(
+                    targetState = currentScreen,
+                    transitionSpec = {
+                        // Smart slide transitions based on navigation direction
+                        val isGoingBack = isNavigatingBack(initialState, targetState)
+
+                        if (isGoingBack) {
+                            // Going back - slide in from left
+                            slideInHorizontally(
+                                initialOffsetX = { width -> -width },
+                                animationSpec = tween(300, easing = FastOutSlowInEasing)
+                            ) togetherWith slideOutHorizontally(
+                                targetOffsetX = { width -> width },
+                                animationSpec = tween(300, easing = FastOutSlowInEasing)
+                            )
+                        } else {
+                            // Going forward - slide in from right
+                            slideInHorizontally(
+                                initialOffsetX = { width -> width },
+                                animationSpec = tween(300, easing = FastOutSlowInEasing)
+                            ) togetherWith slideOutHorizontally(
+                                targetOffsetX = { width -> -width },
+                                animationSpec = tween(300, easing = FastOutSlowInEasing)
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                    label = "screen_transition"
+                ) { screen ->
+                    when (screen) {
+                HomeCareScreen.ONBOARDING -> {
+                    OnboardingScreen(
+                        viewModel = onboardingViewModel,
+                        onOnboardingComplete = { navigateToScreen(HomeCareScreen.MAIN) }
+                    )
+                }
+
+                HomeCareScreen.MAIN -> {
+                    ModernHomeCareMainView(
+                        onMedicationClick = {
+                            selectedBottomTab = BottomNavTab.HEALTH
+                            navigateToScreen(HomeCareScreen.MEDICATIONS)
+                        },
+                        onRoutinesClick = {
+                            selectedBottomTab = BottomNavTab.HEALTH
+                            navigateToScreen(HomeCareScreen.ROUTINES)
+                        },
+                        onAIAssistantClick = {
+                            selectedBottomTab = BottomNavTab.AI_ASSISTANT
+                            navigateToScreen(HomeCareScreen.AI_ASSISTANT)
+                        },
+                        onVoiceControlClick = { navigateToScreen(HomeCareScreen.VOICE_CONTROL) },
+                        onSmartHomeClick = {
+                            selectedBottomTab = BottomNavTab.SMART_HOME
+                            navigateToScreen(HomeCareScreen.SMART_HOME)
+                        },
+                        onFamilyClick = {
+                            selectedBottomTab = BottomNavTab.PROFILE
+                            navigateToScreen(HomeCareScreen.FAMILY)
+                        }
+                    )
+                }
+
+                HomeCareScreen.MEDICATIONS -> {
+                    MedicationView(
+                        medicationViewModel = medicationViewModel,
+                        onBackClick = { navigateToScreen(HomeCareScreen.MAIN) }
+                    )
+                }
+
+                HomeCareScreen.ADD_MEDICATION -> {
+                    AddMedicationView(
+                        medicationViewModel = medicationViewModel,
+                        onBackClick = { navigateToScreen(HomeCareScreen.MEDICATIONS) },
+                        onMedicationAdded = { navigateToScreen(HomeCareScreen.MEDICATIONS) }
+                    )
+                }
+
+                HomeCareScreen.ROUTINES -> {
+                    RoutinesView(
+                        healthRoutineViewModel = healthRoutineViewModel,
+                        onBackClick = { navigateToScreen(HomeCareScreen.MAIN) },
+                        onAddRoutineClick = { navigateToScreen(HomeCareScreen.ADD_ROUTINE) }
+                    )
+                }
+
+                HomeCareScreen.ADD_ROUTINE -> {
+                    AddRoutineView(
+                        healthRoutineViewModel = healthRoutineViewModel,
+                        onBackClick = { navigateToScreen(HomeCareScreen.ROUTINES) },
+                        onRoutineAdded = { navigateToScreen(HomeCareScreen.ROUTINES) }
+                    )
+                }
+
+                HomeCareScreen.AI_ASSISTANT -> {
+                    AIAssistantView(
+                        aiAssistantViewModel = aiAssistantViewModel,
+                        onBackClick = { navigateToScreen(HomeCareScreen.MAIN) }
+                    )
+                }
+
+                HomeCareScreen.VOICE_CONTROL -> {
+                    VoiceControlView(
+                        voiceViewModel = voiceControlViewModel,
+                        onBackClick = { navigateToScreen(HomeCareScreen.MAIN) }
+                    )
+                }
+
+                HomeCareScreen.SMART_HOME -> {
+                    val authState by googleHomeAuthManager.authState.collectAsState()
+
+                    if (authState == com.favdevs.homcareassist.auth.GoogleHomeAuthState.AUTHENTICATED) {
+                        // Show smart home control screen when authenticated
+                        val smartHomeViewModel = remember {
+                            SmartHomeViewModel(homeApp = homeApp)
+                        }
+
+                        SmartHomeControlScreen(
+                            viewModel = smartHomeViewModel,
+                            onNavigateBack = { navigateToScreen(HomeCareScreen.MAIN) },
+                            onAddDevice = { navigateToScreen(HomeCareScreen.DEVICE_SETUP) }
+                        )
+                    } else {
+                        // Show authentication screen when not authenticated
+                        GoogleHomeAuthScreen(
+                            authManager = googleHomeAuthManager,
+                            onAuthSuccess = {
+                                // Stay on smart home screen after successful auth
+                                // The state change will automatically show the control screen
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+
+                HomeCareScreen.DEVICE_SETUP -> {
+                    val authState by googleHomeAuthManager.authState.collectAsState()
+
+                    if (authState == com.favdevs.homcareassist.auth.GoogleHomeAuthState.AUTHENTICATED) {
+                        val smartHomeViewModel = remember {
+                            SmartHomeViewModel(homeApp = homeApp)
+                        }
+
+                        GoogleHomeDeviceSetup(
+                            viewModel = smartHomeViewModel,
+                            onNavigateBack = { navigateToScreen(HomeCareScreen.SMART_HOME) },
+                            onDeviceAdded = { navigateToScreen(HomeCareScreen.SMART_HOME) }
+                        )
+                    } else {
+                        GoogleHomeAuthScreen(
+                            authManager = googleHomeAuthManager,
+                            onAuthSuccess = {
+                                // Stay on device setup after successful auth
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+
+                HomeCareScreen.FAMILY -> {
+                    // TODO: Implement family contacts screen
+                    PlaceholderScreen(
+                        title = "Family Contacts",
+                        subtitle = "Coming soon! This will show your emergency contacts and caregivers.",
+                        onBackClick = { navigateToScreen(HomeCareScreen.MAIN) }
+                    )
+                }
+                    }
+                }
+            }
+        }
+
+        // Bottom Navigation (only show when onboarding is complete)
+        if (isOnboardingCompleted) {
+            ModernBottomNavigation(
+                selectedTab = selectedBottomTab,
+                onTabSelected = { tab ->
+                    selectedBottomTab = tab
+                    // Map bottom nav tabs to screens
+                    when (tab) {
+                        BottomNavTab.HOME -> navigateToScreen(HomeCareScreen.MAIN)
+                        BottomNavTab.HEALTH -> navigateToScreen(HomeCareScreen.MEDICATIONS)
+                        BottomNavTab.SMART_HOME -> navigateToScreen(HomeCareScreen.SMART_HOME)
+                        BottomNavTab.AI_ASSISTANT -> navigateToScreen(HomeCareScreen.AI_ASSISTANT)
+                        BottomNavTab.PROFILE -> navigateToScreen(HomeCareScreen.FAMILY)
+                    }
+                }
+            )
+        }
+    }
+}
+
+/**
+ * Determine if navigation is going back based on screen hierarchy
+ */
+private fun isNavigatingBack(from: HomeCareScreen, to: HomeCareScreen): Boolean {
+    // Bottom navigation screens - these are at the same level, use left-to-right order
+    val bottomNavScreens = listOf(
+        HomeCareScreen.MAIN,        // 0 - Home tab
+        HomeCareScreen.MEDICATIONS, // 1 - Health tab
+        HomeCareScreen.SMART_HOME,  // 2 - Smart Home tab
+        HomeCareScreen.AI_ASSISTANT,// 3 - AI Assistant tab
+        HomeCareScreen.FAMILY       // 4 - Profile tab
+    )
+
+    // Check if both screens are bottom nav screens
+    val fromIndex = bottomNavScreens.indexOf(from)
+    val toIndex = bottomNavScreens.indexOf(to)
+
+    if (fromIndex != -1 && toIndex != -1) {
+        // For bottom nav, slide based on tab position (left to right)
+        return toIndex < fromIndex
+    }
+
+    // Define screen hierarchy for non-bottom-nav screens - lower index = higher in hierarchy
+    val screenHierarchy = listOf(
+        HomeCareScreen.MAIN,           // 0 - Root
+        HomeCareScreen.ONBOARDING,     // 1 - Special case
+        HomeCareScreen.MEDICATIONS,    // 2
+        HomeCareScreen.ADD_MEDICATION, // 3
+        HomeCareScreen.ROUTINES,       // 4
+        HomeCareScreen.ADD_ROUTINE,    // 5
+        HomeCareScreen.AI_ASSISTANT,   // 6
+        HomeCareScreen.VOICE_CONTROL,  // 7
+        HomeCareScreen.SMART_HOME,     // 8
+        HomeCareScreen.DEVICE_SETUP,   // 9
+        HomeCareScreen.FAMILY          // 10
+    )
+
+    val fromHierarchyIndex = screenHierarchy.indexOf(from)
+    val toHierarchyIndex = screenHierarchy.indexOf(to)
+
+    // Going to MAIN is always considered going back (except from ONBOARDING)
+    if (to == HomeCareScreen.MAIN && from != HomeCareScreen.ONBOARDING) {
+        return true
+    }
+
+    // Going from ONBOARDING to MAIN is forward
+    if (from == HomeCareScreen.ONBOARDING && to == HomeCareScreen.MAIN) {
+        return false
+    }
+
+    // Otherwise, compare hierarchy positions
+    return toHierarchyIndex < fromHierarchyIndex
+}
+
+/**
+ * Placeholder screen for features not yet implemented
+ */
+@Composable
+private fun PlaceholderScreen(
+        title: String,
+        subtitle: String,
+        onBackClick: () -> Unit
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            // Back button
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onBackClick,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ArrowBack,
+                        contentDescription = "Back",
+                        modifier = Modifier.size(32.dp),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(16.dp))
+
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+            }
+
+            Spacer(modifier = Modifier.height(64.dp))
+
+            // Content
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer
+                ),
+                shape = RoundedCornerShape(16.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Build,
+                        contentDescription = null,
+                        modifier = Modifier.size(64.dp),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        textAlign = TextAlign.Center
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        textAlign = TextAlign.Center
+                    )
+                }
+        }
+    }
+}

@@ -1,0 +1,262 @@
+package com.favdevs.homcareassist.service
+
+import com.favdevs.homcareassist.config.AIConfig
+import com.google.ai.client.generativeai.GenerativeModel
+import com.google.ai.client.generativeai.type.content
+import com.google.ai.client.generativeai.type.generationConfig
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+
+/**
+ * Service for interacting with Gemini AI for health-related conversations and insights
+ */
+class GeminiAIService {
+
+    companion object {
+        private val API_KEY = AIConfig.getGeminiApiKey()
+
+        // System prompts for different conversation types
+        private const val HEALTH_ASSISTANT_PROMPT = """
+            You are a caring, knowledgeable health assistant for elderly users of HomeCare Assist app. 
+            Your role is to:
+            - Provide gentle, encouraging health guidance
+            - Answer questions about medications, routines, and wellness
+            - Offer motivation and support for health goals
+            - Use simple, clear language appropriate for elderly users
+            - Always recommend consulting healthcare providers for medical decisions
+            - Be empathetic and patient in your responses
+            
+            Keep responses concise but warm. Use encouraging language and avoid medical jargon.
+        """
+
+        private const val WELLNESS_SUMMARY_PROMPT = """
+            You are a health data analyst creating daily wellness summaries for elderly users.
+            Analyze the provided health data and create a warm, encouraging summary that:
+            - Highlights positive achievements
+            - Gently notes areas for improvement
+            - Provides specific, actionable suggestions
+            - Uses encouraging, supportive language
+            - Keeps the tone positive and motivating
+            
+            Format the response as a friendly daily summary.
+        """
+    }
+
+    private val healthAssistantModel = GenerativeModel(
+        modelName = "gemini-1.5-flash",
+        apiKey = API_KEY,
+        generationConfig = generationConfig {
+            temperature = 0.7f
+            topK = 40
+            topP = 0.95f
+            maxOutputTokens = 1024
+        },
+        systemInstruction = content { text(HEALTH_ASSISTANT_PROMPT) }
+    )
+
+    private val wellnessSummaryModel = GenerativeModel(
+        modelName = "gemini-1.5-flash",
+        apiKey = API_KEY,
+        generationConfig = generationConfig {
+            temperature = 0.5f
+            topK = 20
+            topP = 0.8f
+            maxOutputTokens = 512
+        },
+        systemInstruction = content { text(WELLNESS_SUMMARY_PROMPT) }
+    )
+
+    /**
+     * Have a health conversation with the user
+     */
+    suspend fun chatWithHealthAssistant(userMessage: String): Flow<String> = flow {
+        try {
+            val response = healthAssistantModel.generateContent(userMessage)
+            emit(
+                response.text
+                    ?: "I'm sorry, I couldn't understand that. Could you please rephrase your question?"
+            )
+        } catch (e: Exception) {
+            emit("I'm having trouble connecting right now. Please try again in a moment.")
+        }
+    }
+
+    /**
+     * Generate medication guidance
+     */
+    suspend fun getMedicationGuidance(
+        medicationName: String,
+        question: String
+    ): Flow<String> = flow {
+        try {
+            val prompt = """
+                The user is asking about their medication: $medicationName
+                Their question: $question
+                
+                Please provide helpful, general information while emphasizing they should consult their doctor or pharmacist for specific medical advice.
+            """
+
+            val response = healthAssistantModel.generateContent(prompt)
+            emit(
+                response.text
+                    ?: "For specific questions about $medicationName, I recommend speaking with your doctor or pharmacist."
+            )
+        } catch (e: Exception) {
+            emit("I recommend speaking with your doctor or pharmacist about $medicationName.")
+        }
+    }
+
+    /**
+     * Generate routine motivation and tips
+     */
+    suspend fun getRoutineMotivation(
+        routineType: String,
+        completionRate: Float
+    ): Flow<String> = flow {
+        try {
+            val prompt = """
+                The user has a $routineType routine with a completion rate of ${(completionRate * 100).toInt()}%.
+                Provide encouraging motivation and practical tips to help them maintain or improve their routine.
+            """
+
+            val response = healthAssistantModel.generateContent(prompt)
+            emit(
+                response.text
+                    ?: "Keep up the great work with your $routineType routine! Every step counts toward better health."
+            )
+        } catch (e: Exception) {
+            emit("Keep up the great work with your $routineType routine! Every step counts toward better health.")
+        }
+    }
+
+    /**
+     * Generate daily wellness summary
+     */
+    suspend fun generateWellnessSummary(
+        medicationsTaken: Int,
+        totalMedications: Int,
+        routinesCompleted: Int,
+        totalRoutines: Int,
+        additionalNotes: String = ""
+    ): Flow<String> = flow {
+        val medicationRate =
+            if (totalMedications > 0) medicationsTaken.toFloat() / totalMedications else 1f
+        val routineRate = if (totalRoutines > 0) routinesCompleted.toFloat() / totalRoutines else 1f
+
+        try {
+            val prompt = """
+                Today's health data:
+                - Medications: $medicationsTaken out of $totalMedications taken (${(medicationRate * 100).toInt()}%)
+                - Routines: $routinesCompleted out of $totalRoutines completed (${(routineRate * 100).toInt()}%)
+                ${if (additionalNotes.isNotBlank()) "- Additional notes: $additionalNotes" else ""}
+
+                Create a warm, encouraging daily wellness summary.
+            """
+
+            val response = wellnessSummaryModel.generateContent(prompt)
+            emit(response.text ?: generateFallbackSummary(medicationRate, routineRate))
+        } catch (e: Exception) {
+            emit(generateFallbackSummary(medicationRate, routineRate))
+        }
+    }
+
+    /**
+     * Answer general health questions
+     */
+    suspend fun answerHealthQuestion(question: String): Flow<String> = flow {
+        try {
+            val prompt = """
+                Health question: $question
+                
+                Please provide a helpful, general response while emphasizing the importance of consulting healthcare professionals for personalized advice.
+            """
+
+            val response = healthAssistantModel.generateContent(prompt)
+            emit(
+                response.text
+                    ?: "That's a great question! For personalized health advice, I recommend speaking with your healthcare provider."
+            )
+        } catch (e: Exception) {
+            emit("That's a great question! For personalized health advice, I recommend speaking with your healthcare provider.")
+        }
+    }
+
+    /**
+     * Generate emergency guidance
+     */
+    suspend fun getEmergencyGuidance(situation: String): Flow<String> = flow {
+        try {
+            val prompt = """
+                Emergency situation: $situation
+                
+                Provide immediate, helpful guidance while emphasizing the importance of calling emergency services if needed.
+                Keep the response calm and clear.
+            """
+
+            val response = healthAssistantModel.generateContent(prompt)
+            emit(
+                response.text
+                    ?: "If this is a medical emergency, please call 911 immediately. For non-emergency situations, contact your healthcare provider."
+            )
+        } catch (e: Exception) {
+            emit("If this is a medical emergency, please call 911 immediately. For non-emergency situations, contact your healthcare provider.")
+        }
+    }
+
+    /**
+     * Generate personalized health tips
+     */
+    suspend fun getPersonalizedHealthTips(
+        age: Int?,
+        conditions: List<String> = emptyList(),
+        interests: List<String> = emptyList()
+    ): Flow<String> = flow {
+        try {
+            val prompt = buildString {
+                append("Generate personalized health tips for a user")
+                if (age != null) append(" who is $age years old")
+                if (conditions.isNotEmpty()) append(" with conditions: ${conditions.joinToString(", ")}")
+                if (interests.isNotEmpty()) append(" interested in: ${interests.joinToString(", ")}")
+                append(". Focus on practical, achievable wellness suggestions.")
+            }
+
+            val response = healthAssistantModel.generateContent(prompt)
+            emit(
+                response.text
+                    ?: "Here are some general health tips: stay hydrated, get regular exercise, eat nutritious foods, and maintain social connections!"
+            )
+        } catch (e: Exception) {
+            emit("Here are some general health tips: stay hydrated, get regular exercise, eat nutritious foods, and maintain social connections!")
+        }
+    }
+
+    /**
+     * Check if API key is configured
+     */
+    fun isConfigured(): Boolean {
+        return AIConfig.isConfigured()
+    }
+
+    // Helper functions
+    private fun generateFallbackSummary(medicationRate: Float, routineRate: Float): String {
+        return buildString {
+            append("Today's Health Summary:\n\n")
+
+            when {
+                medicationRate >= 0.9f && routineRate >= 0.9f ->
+                    append("Excellent work! You're staying on top of your health goals beautifully.")
+
+                medicationRate >= 0.7f && routineRate >= 0.7f ->
+                    append("Great progress! You're doing well with your health routine.")
+
+                medicationRate >= 0.5f || routineRate >= 0.5f ->
+                    append("You're making good progress. Keep up the healthy habits!")
+
+                else ->
+                    append("Every step counts! Tomorrow is a new opportunity for better health.")
+            }
+
+            append("\n\nRemember: consistency is key to good health. You're doing great!")
+        }
+    }
+}

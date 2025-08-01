@@ -1,0 +1,231 @@
+package com.favdevs.homcareassist.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.favdevs.homcareassist.service.ConversationState
+import com.favdevs.homcareassist.service.ConnectionStatus
+import com.favdevs.homcareassist.service.GeminiLiveStreamingService
+import com.favdevs.homcareassist.service.GeminiStreamingServiceFactory
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+
+/**
+ * ViewModel for managing Gemini Live Streaming Service
+ * Handles UI state and service lifecycle for elderly-friendly voice interactions
+ */
+class GeminiStreamingViewModel(application: Application) : AndroidViewModel(application) {
+    
+    private val serviceFactory = GeminiStreamingServiceFactory.getInstance(application)
+    private val streamingService: GeminiLiveStreamingService by lazy { 
+        serviceFactory.getStreamingService() 
+    }
+    
+    // UI State flows
+    val conversationState: StateFlow<ConversationState> = streamingService.conversationState
+    val connectionStatus: StateFlow<ConnectionStatus> = streamingService.connectionStatus
+    val currentResponse: StateFlow<String> = streamingService.currentResponse
+    val isProcessing: StateFlow<Boolean> = streamingService.isProcessing
+    
+    // UI state for elderly-friendly interface
+    private val _isListening = MutableStateFlow(false)
+    val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+    
+    private val _isMuted = MutableStateFlow(false)
+    val isMuted: StateFlow<Boolean> = _isMuted.asStateFlow()
+    
+    private val _errorMessage = MutableStateFlow<String?>(null)
+    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+    
+    private val _isSessionNearTimeout = MutableStateFlow(false)
+    val isSessionNearTimeout: StateFlow<Boolean> = _isSessionNearTimeout.asStateFlow()
+    
+    // Combined UI state for easy consumption
+    val uiState: StateFlow<StreamingUiState> = combine(
+        conversationState,
+        connectionStatus,
+        isProcessing,
+        isListening,
+        isMuted,
+        errorMessage
+    ) { conversation, connection, processing, listening, muted, error ->
+        StreamingUiState(
+            conversationState = conversation,
+            connectionStatus = connection,
+            isProcessing = processing,
+            isListening = listening,
+            isMuted = muted,
+            errorMessage = error,
+            canStartConversation = conversation == ConversationState.IDLE && connection == ConnectionStatus.DISCONNECTED,
+            canStopConversation = conversation != ConversationState.IDLE,
+            showMuteButton = conversation == ConversationState.LISTENING,
+            showProcessingIndicator = processing
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = StreamingUiState()
+    )
+    
+    init {
+        // Monitor conversation state changes
+        viewModelScope.launch {
+            conversationState.collect { state ->
+                _isListening.value = state == ConversationState.LISTENING
+                
+                // Clear error when conversation starts successfully
+                if (state == ConversationState.LISTENING) {
+                    _errorMessage.value = null
+                }
+                
+                // Set error message for error states
+                if (state == ConversationState.ERROR) {
+                    _errorMessage.value = "I'm having trouble connecting right now. Please try again in a moment."
+                }
+            }
+        }
+        
+        // Monitor for session timeout warnings
+        viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(60000) // Check every minute
+                if (serviceFactory.isServiceActive() && streamingService.isSessionNearTimeout()) {
+                    _isSessionNearTimeout.value = true
+                }
+            }
+        }
+    }
+    
+    /**
+     * Start a new conversation session
+     */
+    fun startConversation() {
+        viewModelScope.launch {
+            try {
+                _errorMessage.value = null
+                val result = streamingService.startConversation()
+                
+                if (result.isFailure) {
+                    _errorMessage.value = "I couldn't start our conversation right now. Please make sure you're connected to the internet and try again."
+                }
+            } catch (e: Exception) {
+                _errorMessage.value = "Something went wrong starting our conversation. Please try again."
+            }
+        }
+    }
+    
+    /**
+     * Stop the current conversation session
+     */
+    fun stopConversation() {
+        viewModelScope.launch {
+            try {
+                streamingService.stopConversation()
+                _isSessionNearTimeout.value = false
+            } catch (e: Exception) {
+                _errorMessage.value = "I had trouble stopping the conversation, but it should be stopped now."
+            }
+        }
+    }
+    
+    /**
+     * Send text input to the conversation
+     */
+    fun sendTextMessage(message: String) {
+        if (message.isBlank()) return
+        
+        viewModelScope.launch {
+            try {
+                streamingService.sendTextInput(message)
+            } catch (e: Exception) {
+                _errorMessage.value = "I couldn't send that message. Please try again."
+            }
+        }
+    }
+    
+    /**
+     * Toggle microphone mute/unmute
+     */
+    fun toggleMute() {
+        try {
+            streamingService.toggleMute()
+            _isMuted.value = !_isMuted.value
+        } catch (e: Exception) {
+            _errorMessage.value = "I had trouble with the microphone. Please try again."
+        }
+    }
+    
+    /**
+     * Clear any current error message
+     */
+    fun clearError() {
+        _errorMessage.value = null
+    }
+    
+    /**
+     * Extend session when approaching timeout
+     */
+    fun extendSession() {
+        viewModelScope.launch {
+            stopConversation()
+            kotlinx.coroutines.delay(1000) // Brief pause
+            startConversation()
+            _isSessionNearTimeout.value = false
+        }
+    }
+    
+    /**
+     * Dismiss session timeout warning
+     */
+    fun dismissTimeoutWarning() {
+        _isSessionNearTimeout.value = false
+    }
+    
+    /**
+     * Get friendly status message for elderly users
+     */
+    fun getFriendlyStatusMessage(): String {
+        return when (uiState.value.conversationState) {
+            ConversationState.IDLE -> "Ready to chat! Press the start button when you'd like to talk."
+            ConversationState.CONNECTING -> "Just a moment... I'm getting ready to talk with you."
+            ConversationState.LISTENING -> "I'm listening! Go ahead and speak - I'm here to help."
+            ConversationState.PROCESSING -> "I'm thinking about what you said... just a moment please."
+            ConversationState.RESPONDING -> "Let me help you with that..."
+            ConversationState.ERROR -> "I'm having some trouble right now. Let's try again in a moment."
+        }
+    }
+    
+    /**
+     * Get connection status message for elderly users
+     */
+    fun getConnectionMessage(): String {
+        return when (uiState.value.connectionStatus) {
+            ConnectionStatus.DISCONNECTED -> "Not connected"
+            ConnectionStatus.CONNECTING -> "Connecting..."
+            ConnectionStatus.CONNECTED -> "Connected and ready!"
+            ConnectionStatus.ERROR -> "Connection problem - let's try again"
+        }
+    }
+    
+    override fun onCleared() {
+        super.onCleared()
+        // Clean up service when ViewModel is destroyed
+        serviceFactory.destroyService()
+    }
+}
+
+/**
+ * UI state data class for the streaming interface
+ */
+data class StreamingUiState(
+    val conversationState: ConversationState = ConversationState.IDLE,
+    val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
+    val isProcessing: Boolean = false,
+    val isListening: Boolean = false,
+    val isMuted: Boolean = false,
+    val errorMessage: String? = null,
+    val canStartConversation: Boolean = true,
+    val canStopConversation: Boolean = false,
+    val showMuteButton: Boolean = false,
+    val showProcessingIndicator: Boolean = false
+)

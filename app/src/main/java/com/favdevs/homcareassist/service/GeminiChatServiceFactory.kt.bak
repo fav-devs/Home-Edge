@@ -1,0 +1,73 @@
+package com.favdevs.homcareassist.service
+
+import android.content.Context
+import com.favdevs.homcareassist.data.database.HomeCareDatabase
+import com.favdevs.homcareassist.data.repository.HealthRoutineRepository
+import com.favdevs.homcareassist.data.repository.MedicationRepository
+
+/**
+ * Factory class for creating and managing GeminiChatService instances
+ * Handles dependency injection and service lifecycle
+ */
+class GeminiChatServiceFactory(private val context: Context) {
+    
+    private var serviceInstance: GeminiChatService? = null
+    private val database: HomeCareDatabase by lazy { 
+        HomeCareDatabase.getDatabase(context) 
+    }
+    
+    /**
+     * Get or create the chat service instance
+     */
+    fun getChatService(): GeminiChatService {
+        return serviceInstance ?: createChatService().also { serviceInstance = it }
+    }
+    
+    /**
+     * Create a new chat service with all dependencies
+     */
+    private fun createChatService(): GeminiChatService {
+        // Initialize repositories
+        val medicationRepository = MedicationRepository(database.medicationDao())
+        val healthRoutineRepository = HealthRoutineRepository(database.healthRoutineDao())
+        
+        // Initialize services
+        val smartHomeService = SmartHomeControlService(context, database)
+        val reminderService = ReminderService(context, database)
+        
+        return GeminiChatService(
+            context = context,
+            database = database,
+            medicationRepository = medicationRepository,
+            healthRoutineRepository = healthRoutineRepository,
+            smartHomeService = smartHomeService,
+            reminderService = reminderService
+        )
+    }
+    
+    /**
+     * Destroy the current service instance
+     */
+    fun destroyService() {
+        serviceInstance?.destroy()
+        serviceInstance = null
+    }
+    
+    /**
+     * Check if service is properly configured
+     */
+    fun isServiceConfigured(): Boolean {
+        return serviceInstance?.isConfigured() ?: false
+    }
+    
+    companion object {
+        @Volatile
+        private var INSTANCE: GeminiChatServiceFactory? = null
+        
+        fun getInstance(context: Context): GeminiChatServiceFactory {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: GeminiChatServiceFactory(context.applicationContext).also { INSTANCE = it }
+            }
+        }
+    }
+}

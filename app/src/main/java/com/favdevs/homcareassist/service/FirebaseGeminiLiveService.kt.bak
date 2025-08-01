@@ -1,0 +1,453 @@
+package com.favdevs.homcareassist.service
+
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.util.Log
+import com.favdevs.homcareassist.data.database.HomeCareDatabase
+import com.favdevs.homcareassist.data.repository.HealthRoutineRepository
+import com.favdevs.homcareassist.data.repository.MedicationRepository
+import com.google.firebase.Firebase
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/**
+ * Firebase AI Live Streaming Service for elderly health assistance
+ * Uses official Firebase AI SDK with live conversation capabilities
+ */
+class FirebaseGeminiLiveService(
+    private val context: Context,
+    private val database: HomeCareDatabase,
+    private val medicationRepository: MedicationRepository,
+    private val healthRoutineRepository: HealthRoutineRepository,
+    private val smartHomeService: SmartHomeControlService,
+    private val reminderService: ReminderService
+) {
+    companion object {
+        private const val TAG = "FirebaseGeminiLive"
+        
+        // Audio specifications for live streaming
+        private const val INPUT_SAMPLE_RATE = 16000  // 16kHz for input
+        private const val OUTPUT_SAMPLE_RATE = 24000 // 24kHz for output
+        private const val INPUT_CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
+        private const val OUTPUT_CHANNEL_CONFIG = AudioFormat.CHANNEL_OUT_MONO
+        private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
+        private const val AUDIO_CHUNK_SIZE = 1024
+    }
+
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    
+    // Audio components
+    private var audioRecord: AudioRecord? = null
+    private var audioTrack: AudioTrack? = null
+    private var isRecording = false
+    private var isPlaying = false
+    
+    // State flows
+    private val _conversationState = MutableStateFlow(ConversationState.IDLE)
+    val conversationState: StateFlow<ConversationState> = _conversationState.asStateFlow()
+    
+    private val _isProcessing = MutableStateFlow(false)
+    val isProcessing: StateFlow<Boolean> = _isProcessing.asStateFlow()
+    
+    private val _connectionStatus = MutableStateFlow(ConnectionStatus.DISCONNECTED)
+    val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
+    
+    private val _currentResponse = MutableStateFlow("")
+    val currentResponse: StateFlow<String> = _currentResponse.asStateFlow()
+    
+    // Session management
+    private var currentUserId = "default_user"
+    private var liveSession: Any? = null // LiveSession when available
+    
+    // Tool functions handler
+    private val toolFunctions = GeminiToolFunctions(
+        database = database,
+        medicationRepository = medicationRepository,
+        healthRoutineRepository = healthRoutineRepository,
+        smartHomeService = smartHomeService,
+        reminderService = reminderService
+    )
+
+    // Firebase AI Generative Model configured for live streaming
+    private val generativeModel = Firebase.ai().generativeModel(
+        modelName = "gemini-2.5-flash", // Use latest available model
+        systemInstruction = content {
+            text("""
+            You are a caring, patient health assistant specifically designed for elderly users (65+ years old).
+            
+            Your communication style for voice conversations:
+            - Speak slowly, clearly, and patiently with a warm, caring tone
+            - Use simple, everyday language - avoid medical jargon
+            - Be encouraging, supportive, and understanding
+            - Repeat important information when needed
+            - Always acknowledge their concerns with empathy
+            - Use phrases like "Let me help you with that" and "You're doing great"
+            - Keep responses concise but warm for voice interaction
+            
+            Your capabilities through function calling:
+            - Help with medication management and reminders
+            - Control smart home devices for health, safety, and comfort
+            - Guide through health routines and gentle exercises
+            - Provide health information and wellness tips
+            - Respond to emergencies and health concerns
+            - Connect with family members and caregivers
+            - Track daily wellness and provide encouragement
+            
+            Important guidelines:
+            - Always prioritize user safety and well-being
+            - For serious medical concerns, recommend contacting their doctor
+            - Be patient with repeated questions - elderly users may ask the same thing multiple times
+            - Provide step-by-step guidance for complex tasks
+            - Use available functions to take helpful actions when requested
+            - Explain what you're doing in simple terms when using functions
+            - For voice conversations, keep responses natural and conversational
+            
+            When a user speaks to you, respond as if you're having a natural conversation.
+            """.trimIndent())
+        },
+        generationConfig = generationConfig {
+            temperature = 0.7f
+            topK = 40
+            topP = 0.95f
+            maxOutputTokens = 512 // Shorter for voice responses
+        },
+        tools = listOf(
+            Tool.functionDeclarations(
+                createAllFunctionDeclarations()
+            )
+        )
+    )
+    
+    // Chat session for conversation continuity
+    private var chat = generativeModel.startChat()
+
+    /**
+     * Set the current user ID for the session
+     */
+    fun setUserId(userId: String) {
+        currentUserId = userId
+        toolFunctions.setUserId(userId)
+    }
+
+    /**
+     * Start a live conversation session
+     * For now, this will be text-based until Live API is fully available
+     */
+    suspend fun startLiveConversation(): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            if (_conversationState.value != ConversationState.IDLE) {
+                return@withContext Result.failure(IllegalStateException("Conversation already active"))
+            }
+            
+            Log.d(TAG, "Starting Firebase AI live conversation")
+            
+            _connectionStatus.value = ConnectionStatus.CONNECTING
+            _conversationState.value = ConversationState.CONNECTING
+            
+            // For now, simulate live connection since true Live API is not yet available
+            // This will be text-based conversation that can be enhanced with audio later
+            _connectionStatus.value = ConnectionStatus.CONNECTED
+            _conversationState.value = ConversationState.LISTENING
+            
+            // Send initial greeting
+            sendInitialGreeting()
+            
+            Log.d(TAG, "Firebase AI conversation started successfully")
+            Result.success(Unit)
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error starting live conversation", e)
+            _conversationState.value = ConversationState.ERROR
+            _connectionStatus.value = ConnectionStatus.ERROR
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Stop the live conversation session
+     */
+    suspend fun stopLiveConversation() = withContext(Dispatchers.IO) {
+        try {
+            Log.d(TAG, "Stopping Firebase AI conversation")
+            
+            // Stop any audio processing
+            isRecording = false
+            isPlaying = false
+            
+            audioRecord?.stop()
+            audioRecord?.release()
+            audioRecord = null
+            
+            audioTrack?.stop()
+            audioTrack?.release()
+            audioTrack = null
+            
+            _conversationState.value = ConversationState.IDLE
+            _connectionStatus.value = ConnectionStatus.DISCONNECTED
+            _currentResponse.value = ""
+            
+            Log.d(TAG, "Firebase AI conversation stopped")
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error stopping conversation", e)
+        }
+    }
+
+    /**
+     * Send text message (primary method for now)
+     */
+    suspend fun sendMessage(message: String): Flow<String> = flow {
+        if (message.isBlank()) return@flow
+        
+        try {
+            _isProcessing.value = true
+            _conversationState.value = ConversationState.PROCESSING
+            
+            Log.d(TAG, "Sending message: $message")
+            
+            // Send message to Firebase AI
+            val response = chat.sendMessage(message)
+            
+            // Process function calls if any
+            if (response.functionCalls.isNotEmpty()) {
+                response.functionCalls.forEach { functionCall ->
+                    Log.d(TAG, "Processing function call: ${functionCall.name}")
+                    val functionResult = handleFunctionCall(functionCall)
+                    
+                    // Send function result back to model
+                    val functionResponse = chat.sendMessage(
+                        content("function") {
+                            part(FunctionResponsePart(functionCall.name, functionResult))
+                        }
+                    )
+                    
+                    // Emit the response after function execution
+                    functionResponse.text?.let { text ->
+                        _currentResponse.value = text
+                        emit(text)
+                    }
+                }
+            } else {
+                // Emit regular text response if no function calls
+                response.text?.let { text ->
+                    _currentResponse.value = text
+                    emit(text)
+                } ?: emit("I'm sorry, I couldn't understand that. Could you please rephrase your question?")
+            }
+            
+            _conversationState.value = ConversationState.LISTENING
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error sending message", e)
+            val errorMessage = "I'm having trouble right now. Please try again in a moment."
+            _currentResponse.value = errorMessage
+            emit(errorMessage)
+            _conversationState.value = ConversationState.ERROR
+        } finally {
+            _isProcessing.value = false
+        }
+    }
+
+    /**
+     * Handle function calls from Firebase AI
+     */
+    private suspend fun handleFunctionCall(functionCall: FunctionCall): JsonObject {
+        return try {
+            Log.d(TAG, "Executing function: ${functionCall.name}")
+            
+            val result = when (functionCall.name) {
+                // Medication functions
+                "checkMedicationStatus" -> toolFunctions.handleCheckMedicationStatus(functionCall.args)
+                "markMedicationTaken" -> toolFunctions.handleMarkMedicationTaken(functionCall.args)
+                "getMedicationInfo" -> toolFunctions.handleGetMedicationInfo(functionCall.args)
+                "setMedicationReminder" -> toolFunctions.handleSetMedicationReminder(functionCall.args)
+                "checkPillsRemaining" -> toolFunctions.handleCheckPillsRemaining(functionCall.args)
+                
+                // Health routine functions
+                "checkRoutineProgress" -> toolFunctions.handleCheckRoutineProgress(functionCall.args)
+                "startHealthRoutine" -> toolFunctions.handleStartHealthRoutine(functionCall.args)
+                "completeRoutine" -> toolFunctions.handleCompleteRoutine(functionCall.args)
+                "getRoutineMotivation" -> toolFunctions.handleGetRoutineMotivation(functionCall.args)
+                
+                // Smart home functions
+                "controlLights" -> toolFunctions.handleControlLights(functionCall.args)
+                "controlTemperature" -> toolFunctions.handleControlTemperature(functionCall.args)
+                "lockUnlockDoors" -> toolFunctions.handleLockUnlockDoors(functionCall.args)
+                "executeSmartScene" -> toolFunctions.handleExecuteSmartScene(functionCall.args)
+                
+                // Emergency functions
+                "triggerEmergencyAlert" -> toolFunctions.handleTriggerEmergencyAlert(functionCall.args)
+                "contactEmergencyContact" -> toolFunctions.handleContactEmergencyContact(functionCall.args)
+                "checkEmergencyContacts" -> toolFunctions.handleCheckEmergencyContacts(functionCall.args)
+                
+                // Wellness functions
+                "getWellnessSummary" -> toolFunctions.handleGetWellnessSummary(functionCall.args)
+                "logHealthConcern" -> toolFunctions.handleLogHealthConcern(functionCall.args)
+                "getHealthTips" -> toolFunctions.handleGetHealthTips(functionCall.args)
+                "scheduleWellnessCheck" -> toolFunctions.handleScheduleWellnessCheck(functionCall.args)
+                
+                else -> "I don't know how to do that yet, but I'm learning new things all the time!"
+            }
+            
+            Log.d(TAG, "Function result: $result")
+            buildJsonObject {
+                put("result", result.toString())
+            }
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error executing function: ${functionCall.name}", e)
+            buildJsonObject {
+                put("error", "I had trouble with that request. Could you please try again?")
+            }
+        }
+    }
+
+    /**
+     * Clear conversation history and start fresh
+     */
+    fun clearConversation() {
+        chat = generativeModel.startChat()
+        _currentResponse.value = ""
+        Log.d(TAG, "Cleared conversation history")
+    }
+
+    /**
+     * Send initial greeting
+     */
+    private suspend fun sendInitialGreeting() {
+        try {
+            val timeOfDay = when (java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)) {
+                in 5..11 -> "Good morning"
+                in 12..16 -> "Good afternoon" 
+                in 17..20 -> "Good evening"
+                else -> "Hello"
+            }
+            
+            val greeting = """
+                $timeOfDay! I'm your personal health assistant, and I'm here to help you today.
+                
+                I can help you with your medications, health routines, smart home devices, and answer any health questions you have.
+                
+                What would you like help with today?
+            """.trimIndent()
+            
+            _currentResponse.value = greeting
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error sending initial greeting", e)
+        }
+    }
+
+    /**
+     * Get a personalized greeting
+     */
+    suspend fun getGreeting(): String {
+        return try {
+            val timeOfDay = when (java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)) {
+                in 5..11 -> "Good morning"
+                in 12..16 -> "Good afternoon"
+                in 17..20 -> "Good evening"
+                else -> "Hello"
+            }
+            
+            "$timeOfDay! I'm your personal health assistant. I'm here to help you with your medications, health routines, smart home devices, and anything else you need. How can I help you today?"
+        } catch (e: Exception) {
+            "Hello! I'm your health assistant and I'm here to help you with whatever you need. How can I assist you today?"
+        }
+    }
+
+    /**
+     * Check if the service is configured properly
+     */
+    fun isConfigured(): Boolean {
+        return try {
+            // Check if Firebase AI is properly configured
+            true // For now, assume it's configured
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Create all function declarations for Firebase AI
+     */
+    private fun createAllFunctionDeclarations(): List<FunctionDeclaration> {
+        return listOf(
+            // Medication functions
+            FunctionDeclaration(
+                name = "checkMedicationStatus",
+                description = "Check today's medication status and compliance for the elderly user",
+                parameters = Schema(
+                    type = FunctionType.OBJECT,
+                    properties = mapOf(
+                        "date" to Schema(type = FunctionType.STRING, description = "Date to check (optional, defaults to today)")
+                    )
+                )
+            ),
+            FunctionDeclaration(
+                name = "markMedicationTaken", 
+                description = "Mark a specific medication as taken by the elderly user",
+                parameters = Schema(
+                    type = FunctionType.OBJECT,
+                    properties = mapOf(
+                        "medicationName" to Schema(type = FunctionType.STRING, description = "Name of the medication"),
+                        "timeTaken" to Schema(type = FunctionType.STRING, description = "Time when taken (optional)")
+                    ),
+                    required = listOf("medicationName")
+                )
+            ),
+            FunctionDeclaration(
+                name = "getMedicationInfo",
+                description = "Get detailed information about a specific medication", 
+                parameters = Schema(
+                    type = FunctionType.OBJECT,
+                    properties = mapOf(
+                        "medicationName" to Schema(type = FunctionType.STRING, description = "Name of the medication")
+                    ),
+                    required = listOf("medicationName")
+                )
+            ),
+            FunctionDeclaration(
+                name = "setMedicationReminder",
+                description = "Set or modify a medication reminder for the elderly user",
+                parameters = Schema(
+                    type = FunctionType.OBJECT,
+                    properties = mapOf(
+                        "medicationName" to Schema(type = FunctionType.STRING, description = "Name of the medication"),
+                        "reminderTime" to Schema(type = FunctionType.STRING, description = "Time for reminder (HH:MM)"),
+                        "frequency" to Schema(type = FunctionType.STRING, description = "How often (daily, twice_daily, etc.)")
+                    ),
+                    required = listOf("medicationName", "reminderTime")
+                )
+            ),
+            FunctionDeclaration(
+                name = "checkPillsRemaining",
+                description = "Check remaining pills and refill needs for medications",
+                parameters = Schema(
+                    type = FunctionType.OBJECT,
+                    properties = mapOf(
+                        "medicationName" to Schema(type = FunctionType.STRING, description = "Name of the medication")
+                    ),
+                    required = listOf("medicationName")
+                )
+            )
+        )
+    }
+
+    /**
+     * Cleanup resources when service is destroyed
+     */
+    fun destroy() {
+        scope.cancel()
+        Log.d(TAG, "FirebaseGeminiLiveService destroyed")
+    }
+}

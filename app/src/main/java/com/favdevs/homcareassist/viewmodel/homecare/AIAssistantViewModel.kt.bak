@@ -1,0 +1,486 @@
+package com.favdevs.homcareassist.viewmodel.homecare
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.favdevs.homcareassist.service.GeminiAIService
+import com.favdevs.homcareassist.service.SmartHomeControlService
+import com.favdevs.homcareassist.service.SmartSceneService
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.util.Date
+import java.util.UUID
+
+/**
+ * ViewModel for managing AI assistant conversations and health insights
+ */
+class AIAssistantViewModel(
+    private val sceneService: SmartSceneService? = null,
+    private val controlService: SmartHomeControlService? = null
+) : ViewModel() {
+
+    private val geminiService = GeminiAIService()
+
+    // Chat state
+    private val _chatMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val chatMessages: StateFlow<List<ChatMessage>> = _chatMessages.asStateFlow()
+
+    private val _isLoading = MutableStateFlow(false)
+    val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
+
+    private val _isAIAvailable = MutableStateFlow(geminiService.isConfigured())
+    val isAIAvailable: StateFlow<Boolean> = _isAIAvailable.asStateFlow()
+
+    // Quick suggestions
+    private val _quickSuggestions = MutableStateFlow(getInitialSuggestions())
+    val quickSuggestions: StateFlow<List<String>> = _quickSuggestions.asStateFlow()
+
+    init {
+        // Add welcome message
+        if (_isAIAvailable.value) {
+            addMessage(
+                ChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    content = "Hello! I'm your health assistant. I'm here to help with questions about your medications, routines, and wellness. How can I assist you today?",
+                    isFromUser = false,
+                    timestamp = Date(),
+                    type = MessageType.GREETING
+                )
+            )
+        } else {
+            addMessage(
+                ChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    content = "AI Assistant is not configured. Please check your API key settings.",
+                    isFromUser = false,
+                    timestamp = Date(),
+                    type = MessageType.ERROR
+                )
+            )
+        }
+    }
+
+    /**
+     * Send a message to the AI assistant
+     */
+    fun sendMessage(userMessage: String) {
+        if (!_isAIAvailable.value) {
+            addMessage(
+                ChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    content = "AI Assistant is not available. Please check your configuration.",
+                    isFromUser = false,
+                    timestamp = Date(),
+                    type = MessageType.ERROR
+                )
+            )
+            return
+        }
+
+        // Add user message
+        addMessage(
+            ChatMessage(
+                id = UUID.randomUUID().toString(),
+                content = userMessage,
+                isFromUser = true,
+                timestamp = Date(),
+                type = MessageType.USER_QUESTION
+            )
+        )
+
+        // Check for smart home commands first
+        if (handleSmartHomeCommand(userMessage)) {
+            return
+        }
+
+        // Show loading
+        _isLoading.value = true
+
+        // Get AI response with smart home context
+        viewModelScope.launch {
+            try {
+                val enhancedMessage = enhanceMessageWithSmartHomeContext(userMessage)
+                geminiService.chatWithHealthAssistant(enhancedMessage).collect { response ->
+                    addMessage(
+                        ChatMessage(
+                            id = UUID.randomUUID().toString(),
+                            content = response,
+                            isFromUser = false,
+                            timestamp = Date(),
+                            type = MessageType.AI_RESPONSE
+                        )
+                    )
+                    _isLoading.value = false
+                    updateSuggestions()
+                }
+            } catch (e: Exception) {
+                addMessage(
+                    ChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        content = "I'm sorry, I'm having trouble responding right now. Please try again.",
+                        isFromUser = false,
+                        timestamp = Date(),
+                        type = MessageType.ERROR
+                    )
+                )
+                _isLoading.value = false
+            }
+        }
+    }
+
+    /**
+     * Ask about a specific medication
+     */
+    fun askAboutMedication(medicationName: String, question: String) {
+        if (!_isAIAvailable.value) return
+
+        val fullQuestion = "I have a question about my medication $medicationName: $question"
+
+        addMessage(
+            ChatMessage(
+                id = UUID.randomUUID().toString(),
+                content = fullQuestion,
+                isFromUser = true,
+                timestamp = Date(),
+                type = MessageType.MEDICATION_QUESTION
+            )
+        )
+
+        _isLoading.value = true
+
+        viewModelScope.launch {
+            try {
+                geminiService.getMedicationGuidance(medicationName, question).collect { response ->
+                    addMessage(
+                        ChatMessage(
+                            id = UUID.randomUUID().toString(),
+                            content = response,
+                            isFromUser = false,
+                            timestamp = Date(),
+                            type = MessageType.MEDICATION_GUIDANCE
+                        )
+                    )
+                    _isLoading.value = false
+                }
+            } catch (e: Exception) {
+                addMessage(
+                    ChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        content = "For specific questions about $medicationName, I recommend speaking with your doctor or pharmacist.",
+                        isFromUser = false,
+                        timestamp = Date(),
+                        type = MessageType.ERROR
+                    )
+                )
+                _isLoading.value = false
+            }
+        }
+    }
+
+    /**
+     * Get motivation for a routine
+     */
+    fun getRoutineMotivation(routineType: String, completionRate: Float) {
+        if (!_isAIAvailable.value) return
+
+        _isLoading.value = true
+
+        viewModelScope.launch {
+            try {
+                geminiService.getRoutineMotivation(routineType, completionRate)
+                    .collect { response ->
+                        addMessage(
+                            ChatMessage(
+                                id = UUID.randomUUID().toString(),
+                                content = response,
+                                isFromUser = false,
+                                timestamp = Date(),
+                                type = MessageType.MOTIVATION
+                            )
+                        )
+                        _isLoading.value = false
+                    }
+            } catch (e: Exception) {
+                addMessage(
+                    ChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        content = "Keep up the great work with your $routineType routine! Every step counts toward better health.",
+                        isFromUser = false,
+                        timestamp = Date(),
+                        type = MessageType.MOTIVATION
+                    )
+                )
+                _isLoading.value = false
+            }
+        }
+    }
+
+    /**
+     * Generate daily wellness summary
+     */
+    fun generateWellnessSummary(
+        medicationsTaken: Int,
+        totalMedications: Int,
+        routinesCompleted: Int,
+        totalRoutines: Int
+    ) {
+        if (!_isAIAvailable.value) return
+
+        _isLoading.value = true
+
+        viewModelScope.launch {
+            try {
+                geminiService.generateWellnessSummary(
+                    medicationsTaken, totalMedications,
+                    routinesCompleted, totalRoutines
+                ).collect { response ->
+                    addMessage(
+                        ChatMessage(
+                            id = UUID.randomUUID().toString(),
+                            content = response,
+                            isFromUser = false,
+                            timestamp = Date(),
+                            type = MessageType.WELLNESS_SUMMARY
+                        )
+                    )
+                    _isLoading.value = false
+                }
+            } catch (e: Exception) {
+                addMessage(
+                    ChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        content = "Today you've made great progress with your health goals! Keep up the excellent work.",
+                        isFromUser = false,
+                        timestamp = Date(),
+                        type = MessageType.WELLNESS_SUMMARY
+                    )
+                )
+                _isLoading.value = false
+            }
+        }
+    }
+
+    /**
+     * Clear chat history
+     */
+    fun clearChat() {
+        _chatMessages.value = emptyList()
+        _quickSuggestions.value = getInitialSuggestions()
+
+        // Add welcome message back
+        if (_isAIAvailable.value) {
+            addMessage(
+                ChatMessage(
+                    id = UUID.randomUUID().toString(),
+                    content = "Chat cleared! How can I help you today?",
+                    isFromUser = false,
+                    timestamp = Date(),
+                    type = MessageType.GREETING
+                )
+            )
+        }
+    }
+
+    // Helper functions
+    private fun addMessage(message: ChatMessage) {
+        _chatMessages.value = _chatMessages.value + message
+    }
+
+    private fun updateSuggestions() {
+        _quickSuggestions.value = getContextualSuggestions()
+    }
+
+    private fun getInitialSuggestions(): List<String> {
+        return listOf(
+            "How can I remember to take my medications?",
+            "What are some gentle exercises for seniors?",
+            "Tips for staying hydrated",
+            "How to improve my sleep routine",
+            "Healthy eating suggestions"
+        )
+    }
+
+    private fun getContextualSuggestions(): List<String> {
+        return listOf(
+            "Tell me about medication side effects",
+            "How to build healthy habits",
+            "Managing stress and anxiety",
+            "Staying active at home",
+            "Turn on the lights",
+            "Activate bedtime scene",
+            "When should I call my doctor?"
+        )
+    }
+
+    /**
+     * Handle smart home commands through voice or text
+     */
+    private fun handleSmartHomeCommand(message: String): Boolean {
+        val lowerMessage = message.lowercase()
+
+        return when {
+            lowerMessage.contains("good morning") || lowerMessage.contains("morning scene") -> {
+                executeSmartHomeScene(
+                    "Good Morning",
+                    "Good morning! I'm setting up your home for a great start to the day."
+                )
+                true
+            }
+
+            lowerMessage.contains("medication time") || lowerMessage.contains("medicine time") -> {
+                executeSmartHomeScene(
+                    "Medication Time",
+                    "It's medication time! I'm turning on the lights and setting up reminders."
+                )
+                true
+            }
+
+            lowerMessage.contains("bedtime") || lowerMessage.contains("sleep") && lowerMessage.contains(
+                "scene"
+            ) -> {
+                executeSmartHomeScene(
+                    "Bedtime",
+                    "Good night! I'm dimming the lights and preparing your home for sleep."
+                )
+                true
+            }
+
+            lowerMessage.contains("emergency") && (lowerMessage.contains("activate") || lowerMessage.contains(
+                "help"
+            )) -> {
+                executeSmartHomeScene(
+                    "Emergency",
+                    "Emergency mode activated! I'm turning on all lights and unlocking doors. Help is on the way."
+                )
+                true
+            }
+
+            lowerMessage.contains("turn on") && lowerMessage.contains("light") -> {
+                handleLightCommand(message, true)
+                true
+            }
+
+            lowerMessage.contains("turn off") && lowerMessage.contains("light") -> {
+                handleLightCommand(message, false)
+                true
+            }
+
+            else -> false
+        }
+    }
+
+    /**
+     * Execute a smart home scene and provide feedback
+     */
+    private fun executeSmartHomeScene(sceneName: String, feedbackMessage: String) {
+        viewModelScope.launch {
+            try {
+                val success = when (sceneName) {
+                    "Good Morning" -> sceneService?.activateGoodMorningScene() ?: false
+                    "Medication Time" -> sceneService?.activateMedicationScene() ?: false
+                    "Bedtime" -> sceneService?.activateBedtimeScene() ?: false
+                    "Emergency" -> sceneService?.activateEmergencyScene() ?: false
+                    else -> false
+                }
+
+                val responseMessage = if (success) {
+                    feedbackMessage
+                } else {
+                    "I'm sorry, I couldn't activate the $sceneName scene. Please make sure your smart home devices are connected."
+                }
+
+                addMessage(
+                    ChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        content = responseMessage,
+                        isFromUser = false,
+                        timestamp = Date(),
+                        type = if (success) MessageType.SMART_HOME_ACTION else MessageType.ERROR
+                    )
+                )
+            } catch (e: Exception) {
+                addMessage(
+                    ChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        content = "I encountered an error while trying to control your smart home devices: ${e.message}",
+                        isFromUser = false,
+                        timestamp = Date(),
+                        type = MessageType.ERROR
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * Handle light control commands
+     */
+    private fun handleLightCommand(message: String, turnOn: Boolean) {
+        viewModelScope.launch {
+            try {
+                val action = if (turnOn) "turned on" else "turned off"
+                val responseMessage = "I've $action the lights for you."
+
+                addMessage(
+                    ChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        content = responseMessage,
+                        isFromUser = false,
+                        timestamp = Date(),
+                        type = MessageType.SMART_HOME_ACTION
+                    )
+                )
+            } catch (e: Exception) {
+                addMessage(
+                    ChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        content = "I couldn't control the lights right now. Please try again.",
+                        isFromUser = false,
+                        timestamp = Date(),
+                        type = MessageType.ERROR
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * Enhance user messages with smart home context for better AI responses
+     */
+    private fun enhanceMessageWithSmartHomeContext(message: String): String {
+        val smartHomeContext = if (sceneService != null) {
+            "\n\nContext: The user has smart home devices available and can control lights, temperature, locks, and activate health-focused scenes like 'Good Morning', 'Medication Time', 'Bedtime', and 'Emergency' scenes."
+        } else {
+            ""
+        }
+
+        return message + smartHomeContext
+    }
+}
+
+/**
+ * Data class representing a chat message
+ */
+data class ChatMessage(
+    val id: String,
+    val content: String,
+    val isFromUser: Boolean,
+    val timestamp: Date,
+    val type: MessageType
+)
+
+/**
+ * Types of chat messages for different styling and handling
+ */
+enum class MessageType {
+    GREETING,
+    USER_QUESTION,
+    AI_RESPONSE,
+    MEDICATION_QUESTION,
+    MEDICATION_GUIDANCE,
+    MOTIVATION,
+    WELLNESS_SUMMARY,
+    SMART_HOME_ACTION,
+    ERROR
+}

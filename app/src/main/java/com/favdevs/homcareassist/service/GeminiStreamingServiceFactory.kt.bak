@@ -1,0 +1,73 @@
+package com.favdevs.homcareassist.service
+
+import android.content.Context
+import com.favdevs.homcareassist.data.database.HomeCareDatabase
+import com.favdevs.homcareassist.data.repository.HealthRoutineRepository
+import com.favdevs.homcareassist.data.repository.MedicationRepository
+
+/**
+ * Factory class for creating and managing GeminiLiveStreamingService instances
+ * Handles dependency injection and service lifecycle
+ */
+class GeminiStreamingServiceFactory(private val context: Context) {
+    
+    private var serviceInstance: GeminiLiveStreamingService? = null
+    private val database: HomeCareDatabase by lazy { 
+        HomeCareDatabase.getDatabase(context) 
+    }
+    
+    /**
+     * Get or create the streaming service instance
+     */
+    fun getStreamingService(): GeminiLiveStreamingService {
+        return serviceInstance ?: createStreamingService().also { serviceInstance = it }
+    }
+    
+    /**
+     * Create a new streaming service with all dependencies
+     */
+    private fun createStreamingService(): GeminiLiveStreamingService {
+        // Initialize repositories
+        val medicationRepository = MedicationRepository(database.medicationDao())
+        val healthRoutineRepository = HealthRoutineRepository(database.healthRoutineDao())
+        
+        // Initialize services
+        val smartHomeService = SmartHomeControlService(context, database)
+        val reminderService = ReminderService(context, database)
+        
+        return GeminiLiveStreamingService(
+            context = context,
+            database = database,
+            medicationRepository = medicationRepository,
+            healthRoutineRepository = healthRoutineRepository,
+            smartHomeService = smartHomeService,
+            reminderService = reminderService
+        )
+    }
+    
+    /**
+     * Destroy the current service instance
+     */
+    fun destroyService() {
+        serviceInstance?.destroy()
+        serviceInstance = null
+    }
+    
+    /**
+     * Check if service is currently active
+     */
+    fun isServiceActive(): Boolean {
+        return serviceInstance?.conversationState?.value != ConversationState.IDLE
+    }
+    
+    companion object {
+        @Volatile
+        private var INSTANCE: GeminiStreamingServiceFactory? = null
+        
+        fun getInstance(context: Context): GeminiStreamingServiceFactory {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: GeminiStreamingServiceFactory(context.applicationContext).also { INSTANCE = it }
+            }
+        }
+    }
+}

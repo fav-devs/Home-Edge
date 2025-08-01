@@ -1,0 +1,564 @@
+package com.favdevs.homcareassist.service
+
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.util.Log
+import com.favdevs.homcareassist.data.database.HomeCareDatabase
+import com.favdevs.homcareassist.data.repository.HealthRoutineRepository
+import com.favdevs.homcareassist.data.repository.MedicationRepository
+import com.google.firebase.Firebase
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.generativeai.GenerativeBackend
+import com.google.firebase.ai.generativeai.type.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.*
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.*
+
+/**
+ * Gemini 2.0 Flash Live Streaming Service for elderly health assistance
+ * Provides natural voice interaction with comprehensive tool calling
+ */
+class GeminiLiveStreamingService(
+    private val context: Context,
+    private val database: HomeCareDatabase,
+    private val medicationRepository: MedicationRepository,
+    private val healthRoutineRepository: HealthRoutineRepository,
+    private val smartHomeService: SmartHomeControlService,
+    private val reminderService: ReminderService
+) {
+    companion object {
+        private const val TAG = "GeminiLiveStreaming"
+        private const val SAMPLE_RATE = 16000
+        private const val OUTPUT_SAMPLE_RATE = 24000
+        private const val CHANNEL_CONFIG_IN = AudioFormat.CHANNEL_IN_MONO
+        private const val CHANNEL_CONFIG_OUT = AudioFormat.CHANNEL_OUT_MONO
+        private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
+        private const val SESSION_TIMEOUT_MS = 30 * 60 * 1000L // 30 minutes
+    }
+
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob()
+    // Audio components
+    private var audioRecord: AudioRecord? = null
+    private var audioTrack: AudioTrack? = null
+    private var isRecording = false
+    private var isPlaying = false
+    
+    // State flows
+    private val _conversationState = MutableStateFlow(ConversationState.IDLE)
+    val conversationState: StateFlow<ConversationState> = _conversationState.asStateFlow()
+    
+    private val _currentResponse = MutableStateFlow("")
+    val currentResponse: StateFlow<String> = _currentResponse.asStateFlow()
+    
+    private val _isProcessing = MutableStateFlow(false)
+    val isProcessing: StateFlow<Boolean> = _isProcessing.asStateFlow()
+    
+    private val _connectionStatus = MutableStateFlow(ConnectionStatus.DISCONNECTED)
+    val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
+    
+    // Audio channels
+    private val audioInputChannel = Channel<ByteArray>(Channel.UNLIMITED)
+    private val audioOutputChannel = Channel<ByteArray>(Channel.UNLIMITED)
+    
+    // Session management
+    private var sessionStartTime = 0L
+    private var currentUserId: String = "default_user" // Will be set from authentication
+    
+    /**
+     * Set the current user ID for the session
+     */
+    fun setUserId(userId: String) {
+        currentUserId = userId
+    }
+    
+    // Tool functions handler
+    private val toolFunctions = GeminiToolFunctions(
+        database = database,
+        medicationRepository = medicationRepository,
+        healthRoutineRepository = healthRoutineRepository,
+        smartHomeService = smartHomeService,
+        reminderService = reminderService
+    )
+    
+    // Gemini Live Model with comprehensive tool calling
+    private val liveModel = Firebase.ai(backend = GenerativeBackend.vertexAI()
+        .generativeModel(
+            modelName = "gemini-2.0-flash-exp", // Use the standard Gemini 2.0 model
+            generationConfig = generationConfig {
+                temperature = 0.7f
+                topK = 40
+                topP = 0.95f
+                maxOutputTokens = 1024
+            },
+            systemInstruction = content {
+                text("""
+                You are a caring, patient health assistant specifically designed for elderly users (65+ years old).
+                
+                Your personality and communication style:
+                - Speak slowly, clearly, and patiently with a warm, caring tone
+                - Use simple, everyday language - avoid medical jargon
+                - Be encouraging, supportive, and understanding
+                - Repeat important information when needed
+                - Always acknowledge their concerns with empathy
+                - Use phrases like "Let me help you with that" and "You're doing great"
+                
+                Your capabilities through tool calling:
+                - Help with medication management and reminders
+                - Control smart home devices for health, safety, and comfort
+                - Guide through health routines and gentle exercises
+                - Provide health information and wellness tips
+                - Respond to emergencies and health concerns
+                - Connect with family members and caregivers
+                - Track daily wellness and provide encouragement
+                
+                Important guidelines:
+                - Always prioritize user safety and well-being
+                - For serious medical concerns, recommend contacting their doctor
+                - Be patient with repeated questions - elderly users may ask the same thing multiple times
+                - Provide step-by-step guidance for complex tasks
+                - Use the available tools to take helpful actions when requested
+                - Remember their preferences and previous conversations when possible
+                
+                Respond naturally and conversationally. When using tools, explain what you're doing in simple terms.
+                """.trimIndent()
+            },
+            tools = listOf(
+                Tool.functionDeclarations(
+                    createAllFunctionDeclarations()
+            )
+    private var currentSession: LiveSession? = null
+
+    /**
+     * Start a new voice conversation session
+     */
+    suspend fun startConversation(): Result<Unit> = try {
+        if (_conversationState.value != ConversationState.IDLE) {
+            Result.failure(IllegalStateException("Conversation already active")
+        } else {
+            _connectionStatus.value = ConnectionStatus.CONNECTING
+            _conversationState.value = ConversationState.CONNECTING
+            
+            // Initialize audio components
+            initializeAudio()
+            
+            // Start Gemini Live session
+            currentSession = liveModel.connect()
+            sessionStartTime = System.currentTimeMillis()
+            
+            // Start audio processing
+            startAudioProcessing()
+            
+            _connectionStatus.value = ConnectionStatus.CONNECTED
+            _conversationState.value = ConversationState.LISTENING
+            
+            // Send initial greeting
+            sendInitialGreeting()
+            
+            Log.d(TAG, "Started Gemini Live conversation session")
+            Result.success(Unit)
+        }
+    } catch (e: Exception) {
+        Log.e(TAG, "Error starting conversation", e)
+        _conversationState.value = ConversationState.ERROR
+        _connectionStatus.value = ConnectionStatus.ERROR
+        Result.failure(e)
+    }
+
+    /**
+     * Stop the current conversation session
+     */
+    suspend fun stopConversation() {
+        try {
+            isRecording = false
+            isPlaying = false
+            
+            // Stop audio components
+            audioRecord?.stop()
+            audioRecord?.release()
+            audioRecord = null
+            
+            audioTrack?.stop()
+            audioTrack?.release()
+            audioTrack = null
+            
+            // Close session
+            currentSession?.close()
+            currentSession = null
+            
+            _conversationState.value = ConversationState.IDLE
+            _connectionStatus.value = ConnectionStatus.DISCONNECTED
+            _currentResponse.value = ""
+            
+            Log.d(TAG, "Stopped Gemini Live conversation")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error stopping conversation", e)
+        }
+    }
+
+    /**
+     * Send text input to the conversation
+     */
+    suspend fun sendTextInput(text: String) {
+        try {
+            currentSession?.sendMessage(text)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error sending text input", e)
+        }
+    }
+
+    /**
+     * Toggle mute for audio input
+     */
+    fun toggleMute() {
+        isRecording = !isRecording
+        if (isRecording) {
+            startAudioCapture()
+        } else {
+            audioRecord?.stop()
+        }
+    }
+
+    /**
+     * Check if session is approaching timeout
+     */
+    fun isSessionNearTimeout(): Boolean {
+        val elapsed = System.currentTimeMillis() - sessionStartTime
+        return elapsed > (SESSION_TIMEOUT_MS - 5 * 60 * 1000) // 5 minutes before timeout
+    }
+
+    private suspend fun initializeAudio() {
+        // Initialize AudioRecord for input
+        val inputBufferSize = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE, 
+            CHANNEL_CONFIG_IN, 
+            AUDIO_FORMAT
+        )
+        
+        audioRecord = AudioRecord(
+            MediaRecorder.AudioSource.MIC,
+            SAMPLE_RATE,
+            CHANNEL_CONFIG_IN,
+            AUDIO_FORMAT,
+            inputBufferSize
+        )
+        
+        // Initialize AudioTrack for output
+        val outputBufferSize = AudioTrack.getMinBufferSize(
+            OUTPUT_SAMPLE_RATE,
+            CHANNEL_CONFIG_OUT,
+            AUDIO_FORMAT
+        )
+        
+        audioTrack = AudioTrack(
+            android.media.AudioManager.STREAM_MUSIC,
+            OUTPUT_SAMPLE_RATE,
+            CHANNEL_CONFIG_OUT,
+            AUDIO_FORMAT,
+            outputBufferSize,
+            AudioTrack.MODE_STREAM
+        )
+    }
+
+    private fun startAudioProcessing() {
+        // Audio input processing
+        scope.launch {
+            startAudioCapture()
+        }
+        
+        // Audio output processing
+        scope.launch {
+            startAudioPlayback()
+        }
+        
+        // Session message handling
+        scope.launch {
+            handleSessionMessages()
+        }
+    }
+
+    private suspend fun startAudioCapture() {
+        try {
+            audioRecord?.startRecording()
+            isRecording = true
+            
+            val buffer = ByteArray(1024)
+            while (isRecording && currentSession != null) {
+                val bytesRead = audioRecord?.read(buffer, 0, buffer.size) ?: 0
+                if (bytesRead > 0) {
+                    // Send audio to Gemini Live
+                    audioInputChannel.send(buffer.copyOf(bytesRead)
+                    currentSession?.sendAudio(buffer.copyOf(bytesRead)
+                }
+                delay(10) // Small delay to prevent overwhelming
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in audio capture", e)
+        }
+    }
+
+    private suspend fun startAudioPlayback() {
+        try {
+            audioTrack?.play()
+            isPlaying = true
+            
+            while (isPlaying && currentSession != null) {
+                val audioData = audioOutputChannel.receive()
+                audioTrack?.write(audioData, 0, audioData.size)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in audio playback", e)
+        }
+    }
+
+    private suspend fun handleSessionMessages() {
+        try {
+            currentSession?.messages?.collect { message ->
+                when (message) {
+                    is TextMessage -> {
+                        _currentResponse.value = message.text
+                        Log.d(TAG, "Received text: ${message.text}")
+                    }
+                    is AudioMessage -> {
+                        // Queue audio for playback
+                        audioOutputChannel.send(message.audioData)
+                        Log.d(TAG, "Received audio data: ${message.audioData.size} bytes")
+                    }
+                    is FunctionCallMessage -> {
+                        handleFunctionCall(message.functionCall)
+                    }
+                    is ErrorMessage -> {
+                        Log.e(TAG, "Session error: ${message.error}")
+                        _conversationState.value = ConversationState.ERROR
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error handling session messages", e)
+        }
+    }
+
+    private suspend fun sendInitialGreeting() {
+        val greeting = """
+            Hello! I'm your personal health assistant. I'm here to help you with:
+            
+            • Your medications and reminders
+            • Controlling your smart home devices
+            • Health routines and gentle exercises  
+            • Connecting with your family and caregivers
+            • Daily wellness tracking and encouragement
+            
+            Just speak naturally and tell me how I can help you today!
+        """.trimIndent()
+        
+        currentSession?.sendMessage(greeting)
+    }
+
+    // Tool function implementations will be added in the next part...
+    // This includes all the medication, health routine, smart home, emergency, and wellness tools
+    
+    /**
+     * Create all function declarations for Firebase AI Logic
+     */
+    private fun createAllFunctionDeclarations(): List<FunctionDeclaration> {
+        return listOf(
+            // Medication functions
+            FunctionDeclaration(
+                "checkMedicationStatus",
+                "Check today's medication status and compliance",
+                mapOf(
+                        "date" to Schema(type = FunctionType.STRING, description = "Date to check (optional, defaults to today),
+            FunctionDeclaration(
+                "markMedicationTaken",
+                "Mark a specific medication as taken",
+                mapOf(
+                        "medicationName" to Schema.string("Name of the medication"),
+            FunctionDeclaration(
+                "getMedicationInfo",
+                "Get detailed information about a medication",
+                mapOf(),
+            FunctionDeclaration(
+                "setMedicationReminder",
+                "Set or modify a medication reminder",
+                mapOf(
+                        "medicationName" to Schema.string("Name of the medication"),
+            FunctionDeclaration(
+                "checkPillsRemaining",
+                "Check remaining pills and refill needs",
+                mapOf(),
+            
+            // Health routine functions
+            FunctionDeclaration(
+                "checkRoutineProgress",
+                "Check progress on health routines",
+                mapOf(),
+            FunctionDeclaration(
+                "startHealthRoutine",
+                "Start a specific health routine",
+                mapOf(
+                        "routineType" to Schema.string("Type: exercise, walking, stretching, balance"),
+            FunctionDeclaration(
+                "completeRoutine",
+                "Mark a routine as completed",
+                mapOf(),
+            FunctionDeclaration(
+                "getRoutineMotivation",
+                "Get motivational message for health routines",
+                mapOf(),
+            
+            // Smart home functions
+            FunctionDeclaration(
+                "controlLights",
+                "Control smart lights",
+                mapOf(
+                        "action" to Schema.string("Action: on, off, dim, brighten"),
+            FunctionDeclaration(
+                "controlTemperature",
+                "Adjust thermostat temperature",
+                mapOf(
+                        "temperature" to Schema.integer("Target temperature in Fahrenheit"),
+            FunctionDeclaration(
+                "lockUnlockDoors",
+                "Control smart door locks",
+                mapOf(
+                        "action" to Schema.string("Action: lock or unlock"),
+            FunctionDeclaration(
+                "executeSmartScene",
+                "Execute predefined smart home scenes",
+                mapOf(),
+            
+            // Emergency functions
+            FunctionDeclaration(
+                "triggerEmergencyAlert",
+                "Trigger emergency response system",
+                mapOf(
+                        "emergencyType" to Schema.string("Type: medical, fall, chest_pain, breathing"),
+            FunctionDeclaration(
+                "contactEmergencyContact",
+                "Contact family members or caregivers",
+                mapOf(
+                        "contactType" to Schema.string("Type: family, caregiver, doctor"),
+            FunctionDeclaration(
+                "checkEmergencyContacts",
+                "List available emergency contacts",
+                mapOf(),
+            
+            // Wellness functions
+            FunctionDeclaration(
+                "getWellnessSummary",
+                "Get daily or weekly wellness summary",
+                mapOf(),
+            FunctionDeclaration(
+                "logHealthConcern",
+                "Log a health concern or symptom",
+                mapOf(
+                        "concern" to Schema.string("Description of health concern"),
+            FunctionDeclaration(
+                "getHealthTips",
+                "Get personalized health tips",
+                mapOf(),
+            FunctionDeclaration(
+                "scheduleWellnessCheck",
+                "Schedule a wellness check reminder",
+                mapOf(
+                        "reminderText" to Schema.string("What to remind about")
+        )
+    }
+
+    /**
+     * Handle function calls from Gemini Live
+     */
+    private suspend fun handleFunctionCall(functionCall: FunctionCall) {
+        try {
+            Log.d(TAG, "Handling function call: ${functionCall.contactName}")
+            _isProcessing.value = true
+            
+            val result = when (functionCall.contactName) {
+                // Medication functions
+                "checkMedicationStatus" -> toolFunctions.handleCheckMedicationStatus(functionCall.arguments)
+                "markMedicationTaken" -> toolFunctions.handleMarkMedicationTaken(functionCall.arguments)
+                "getMedicationInfo" -> toolFunctions.handleGetMedicationInfo(functionCall.arguments)
+                "setMedicationReminder" -> toolFunctions.handleSetMedicationReminder(functionCall.arguments)
+                "checkPillsRemaining" -> toolFunctions.handleCheckPillsRemaining(functionCall.arguments)
+                
+                // Health routine functions
+                "checkRoutineProgress" -> toolFunctions.handleCheckRoutineProgress(functionCall.arguments)
+                "startHealthRoutine" -> toolFunctions.handleStartHealthRoutine(functionCall.arguments)
+                "completeRoutine" -> toolFunctions.handleCompleteRoutine(functionCall.arguments)
+                "getRoutineMotivation" -> toolFunctions.handleGetRoutineMotivation(functionCall.arguments)
+                
+                // Smart home functions
+                "controlLights" -> toolFunctions.handleControlLights(functionCall.arguments)
+                "controlTemperature" -> toolFunctions.handleControlTemperature(functionCall.arguments)
+                "lockUnlockDoors" -> toolFunctions.handleLockUnlockDoors(functionCall.arguments)
+                "executeSmartScene" -> toolFunctions.handleExecuteSmartScene(functionCall.arguments)
+                
+                // Emergency functions
+                "triggerEmergencyAlert" -> toolFunctions.handleTriggerEmergencyAlert(functionCall.arguments)
+                "contactEmergencyContact" -> toolFunctions.handleContactEmergencyContact(functionCall.arguments)
+                "checkEmergencyContacts" -> toolFunctions.handleCheckEmergencyContacts(functionCall.arguments)
+                
+                // Wellness functions
+                "getWellnessSummary" -> toolFunctions.handleGetWellnessSummary(functionCall.arguments)
+                "logHealthConcern" -> toolFunctions.handleLogHealthConcern(functionCall.arguments)
+                "getHealthTips" -> toolFunctions.handleGetHealthTips(functionCall.arguments)
+                "scheduleWellnessCheck" -> toolFunctions.handleScheduleWellnessCheck(functionCall.arguments)
+                
+                else -> "I don't know how to do that yet, but I'm learning new things all the time!"
+            }
+            
+            // Send function result back to Gemini
+            currentSession?.sendFunctionResponse(functionCall.contactName, result)
+            
+        } catch (e: Exception) {
+            Log.e(TAG, "Error handling function call: ${functionCall.contactName}", e)
+            currentSession?.sendFunctionResponse(
+                functionCall.contactName, 
+                "I had trouble with that request. Could you please try again?"
+            )
+        } finally {
+            _isProcessing.value = false
+        }
+    }
+
+    // Individual function handlers will be implemented next...
+    // These will integrate with the existing repositories and services
+
+    /**
+     * Cleanup resources when service is destroyed
+     */
+    fun destroy() {
+        scope.launch {
+            stopConversation()
+        }
+        scope.cancel()
+        Log.d(TAG, "GeminiLiveStreamingService destroyed")
+    }
+}
+
+/**
+ * Conversation state enum
+ */
+enum class ConversationState {
+    IDLE,
+    CONNECTING,
+    LISTENING,
+    PROCESSING,
+    RESPONDING,
+    ERROR
+}
+
+/**
+ * Connection status enum  
+ */
+enum class ConnectionStatus {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    ERROR
+}

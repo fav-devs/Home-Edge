@@ -1,0 +1,86 @@
+package com.favdevs.homcareassist.service
+
+import android.content.Context
+import com.favdevs.homcareassist.data.database.HomeCareDatabase
+import com.favdevs.homcareassist.data.repository.HealthRoutineRepository
+import com.favdevs.homcareassist.data.repository.MedicationRepository
+
+/**
+ * Factory class for creating and managing GeminiLiveStreamingServiceV2 instances
+ * Handles dependency injection and service lifecycle for live voice conversations
+ */
+class GeminiLiveServiceFactory(private val context: Context) {
+    
+    private var serviceInstance: GeminiLiveStreamingServiceV2? = null
+    private val database: HomeCareDatabase by lazy { 
+        HomeCareDatabase.getDatabase(context) 
+    }
+    
+    /**
+     * Get or create the live streaming service instance
+     */
+    fun getLiveService(): GeminiLiveStreamingServiceV2 {
+        return serviceInstance ?: createLiveService().also { serviceInstance = it }
+    }
+    
+    /**
+     * Create a new live streaming service with all dependencies
+     */
+    private fun createLiveService(): GeminiLiveStreamingServiceV2 {
+        // Initialize repositories
+        val medicationRepository = MedicationRepository(database.medicationDao())
+        val healthRoutineRepository = HealthRoutineRepository(database.healthRoutineDao())
+        
+        // Initialize services
+        val smartHomeService = SmartHomeControlService(context, database)
+        val reminderService = ReminderService(context, database)
+        
+        return GeminiLiveStreamingServiceV2(
+            context = context,
+            database = database,
+            medicationRepository = medicationRepository,
+            healthRoutineRepository = healthRoutineRepository,
+            smartHomeService = smartHomeService,
+            reminderService = reminderService
+        )
+    }
+    
+    /**
+     * Destroy the current service instance
+     */
+    fun destroyService() {
+        serviceInstance?.destroy()
+        serviceInstance = null
+    }
+    
+    /**
+     * Check if service is currently active
+     */
+    fun isServiceActive(): Boolean {
+        return serviceInstance?.conversationState?.value != ConversationState.IDLE
+    }
+    
+    /**
+     * Check if service is properly configured
+     */
+    fun isServiceConfigured(): Boolean {
+        return try {
+            // Check if Firebase AI Logic is configured
+            // This would check for proper API keys and configuration
+            true // For now, assume it's configured
+        } catch (e: Exception) {
+            false
+        }
+    }
+    
+    companion object {
+        @Volatile
+        private var INSTANCE: GeminiLiveServiceFactory? = null
+        
+        fun getInstance(context: Context): GeminiLiveServiceFactory {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: GeminiLiveServiceFactory(context.applicationContext).also { INSTANCE = it }
+            }
+        }
+    }
+}
